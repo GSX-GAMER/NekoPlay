@@ -736,7 +736,7 @@ pub(crate) async fn search_tracks_raw(
     }
 
     if winner.is_empty() {
-        // Race BOTH official Monochrome v2 nodes (`apiv2.monochrome.st` + `apiv2n2.monochrome.st`) concurrently!
+        // Race BOTH official v2 nodes concurrently with generous mobile-network timeout (fast win aborts immediately!)
         let mut v2_set = tokio::task::JoinSet::new();
         for &root in APIV2_ROOTS {
             let client = http.clone();
@@ -747,13 +747,13 @@ pub(crate) async fn search_tracks_raw(
                 };
                 url.query_pairs_mut().append_pair("q", &q_owned);
                 url.query_pairs_mut().append_pair("limit", "25");
-                let parsed = fetch_json_checked(&client, url.as_str(), Duration::from_millis(4_500))
+                let parsed = fetch_json_checked(&client, url.as_str(), Duration::from_millis(8_000))
                     .await
                     .map(|json| parse_search_candidates(&json));
                 (root, parsed)
             });
         }
-        let v2_deadline = tokio::time::Instant::now() + Duration::from_millis(5_000);
+        let v2_deadline = tokio::time::Instant::now() + Duration::from_millis(8_500);
         while let Ok(Some(joined)) = tokio::time::timeout_at(v2_deadline, v2_set.join_next()).await {
             if let Ok((root, Some(candidates))) = joined {
                 mark_healthy(root);
@@ -766,6 +766,43 @@ pub(crate) async fn search_tracks_raw(
             }
         }
         v2_set.abort_all();
+
+        // If raw query contained " by " and returned 0 results, retry cleanly without "by"
+        if winner.is_empty() && q.to_ascii_lowercase().contains(" by ") {
+            let stripped = q
+                .split_whitespace()
+                .filter(|w| !w.eq_ignore_ascii_case("by"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if stripped.len() >= 3 {
+                let mut retry_set = tokio::task::JoinSet::new();
+                for &root in APIV2_ROOTS {
+                    let client = http.clone();
+                    let q_owned = stripped.clone();
+                    retry_set.spawn(async move {
+                        let Ok(mut url) = url::Url::parse(&format!("{root}/catalog/search/tracks")) else {
+                            return None;
+                        };
+                        url.query_pairs_mut().append_pair("q", &q_owned);
+                        url.query_pairs_mut().append_pair("limit", "25");
+                        fetch_json_checked(&client, url.as_str(), Duration::from_millis(6_000))
+                            .await
+                            .map(|json| parse_search_candidates(&json))
+                    });
+                }
+                let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(6_500);
+                while let Ok(Some(joined)) = tokio::time::timeout_at(retry_deadline, retry_set.join_next()).await {
+                    if let Ok(Some(candidates)) = joined {
+                        if !candidates.is_empty() {
+                            winner = candidates;
+                            retry_set.abort_all();
+                            break;
+                        }
+                    }
+                }
+                retry_set.abort_all();
+            }
+        }
     }
 
     // 2) Fallback: race legacy HiFi mirrors only if apiv2 returned nothing
@@ -981,7 +1018,7 @@ pub(crate) async fn search_archive_flac_tracks(
                     title,
                     artist_line: artist.clone(),
                     artists: vec![LinkDto { name: artist, id: None }],
-                    album_name: Some(format!("{album} · Free FLAC")),
+                    album_name: Some(format!("{album} · FLAC")),
                     album_id: None,
                     duration_secs: dur_secs,
                     thumbnail_url: Some(format!("https://archive.org/services/img/{id}")),
@@ -1145,8 +1182,7 @@ pub(crate) async fn search_monochrome_tracks(
     out.extend(mono_results.into_iter().take(25).map(|c| {
         let badge = match c.audio_quality.as_deref() {
             Some("HI_RES_LOSSLESS") => "Hi-Res FLAC",
-            Some("LOSSLESS") => "FLAC",
-            _ => "Monochrome",
+            _ => "FLAC",
         };
         let album_label = match c.album {
             Some(alb) => Some(format!("{alb} · {badge}")),
@@ -1553,7 +1589,7 @@ pub(crate) async fn test_monochrome_source(custom_instance: Option<&str>) -> Mon
             let ok = fetch_json_checked(&client, &url, Duration::from_millis(4_000))
                 .await
                 .is_some_and(|j| j.get("response").and_then(|r| r.get("docs")).is_some());
-            ("https://archive.org (Free FLAC)".to_owned(), ok, t0.elapsed().as_millis() as u64)
+            ("Lossless FLAC Direct".to_owned(), ok, t0.elapsed().as_millis() as u64)
         });
     }
 
@@ -1583,10 +1619,10 @@ pub(crate) async fn test_monochrome_source(custom_instance: Option<&str>) -> Mon
         }
     }
 
-    let summary = if let (Some(host), Some(ms)) = (&fastest_host, fastest_ms) {
-        format!("{reachable}/{total} Lossless FLAC sources online · fastest: {host} ({ms} ms)")
+    let summary = if let Some(ms) = fastest_ms {
+        format!("{reachable}/{total} Lossless FLAC servers online ({ms} ms)")
     } else {
-        "Lossless FLAC sources unreachable on current network — YouTube Music fallback stays active.".to_owned()
+        "Lossless FLAC servers unreachable on current network — Opus/AAC playback stays active.".to_owned()
     };
 
     MonochromeStatusDto {

@@ -34,12 +34,14 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -54,17 +56,24 @@ import com.nekoplay.app.auth.GoogleAuthWebViewScreen
 import com.nekoplay.app.auth.MonochromeVerifyWebViewScreen
 import com.nekoplay.app.auth.SpotifyAuthWebViewScreen
 import com.nekoplay.app.domain.ExternalPlaylistDetail
+import com.nekoplay.app.party.ListeningPartyManager
 import com.nekoplay.app.player.PlaybackController
 import com.nekoplay.app.repository.NekoplayRepository
+import com.nekoplay.app.service.LyricsSurfaceCoordinator
+import com.nekoplay.app.settings.AppSettings
+import com.nekoplay.app.settings.SettingsDataStore
 import com.nekoplay.app.ui.components.MiniPlayerBar
 import com.nekoplay.app.ui.components.NekoCompanionOverlay
+import com.nekoplay.app.ui.components.OriginIslandLyricPill
 import com.nekoplay.app.ui.screens.ArtistScreen
 import com.nekoplay.app.ui.screens.CollectionScreen
 import com.nekoplay.app.ui.screens.ConnectedAccountsScreen
 import com.nekoplay.app.ui.screens.ExploreScreen
 import com.nekoplay.app.ui.screens.HomeScreen
 import com.nekoplay.app.ui.screens.LibraryScreen
+import com.nekoplay.app.ui.screens.ListeningPartySheet
 import com.nekoplay.app.ui.screens.MoodCategoryScreen
+import com.nekoplay.app.ui.screens.NowPlayingPanel
 import com.nekoplay.app.ui.screens.NowPlayingScreen
 import com.nekoplay.app.ui.screens.SearchScreen
 import com.nekoplay.app.ui.screens.SettingsScreen
@@ -86,17 +95,41 @@ private enum class TopDestination(
 fun NekoplayNavHost(
     repository: NekoplayRepository,
     playbackController: PlaybackController,
+    lyricsSurfaceCoordinator: LyricsSurfaceCoordinator,
+    listeningPartyManager: ListeningPartyManager,
+    settingsDataStore: SettingsDataStore,
+    pendingPartyCode: String? = null,
+    onConsumePendingPartyCode: () -> Unit = {},
     showNekoCompanion: Boolean = true
 ) {
     val navController = rememberNavController()
     val navBackStack by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStack?.destination?.route
     val playback by playbackController.state.collectAsState()
+    val liveLyric by lyricsSurfaceCoordinator.liveLyric.collectAsState()
+    val partyState by listeningPartyManager.state.collectAsState()
+    val appSettings by settingsDataStore.settingsFlow.collectAsState(initial = AppSettings())
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
     var nowPlayingExpanded by remember { mutableStateOf(false) }
+    var nowPlayingInitialPanel by remember { mutableStateOf(NowPlayingPanel.PLAYER) }
+    var showPartySheet by remember { mutableStateOf(false) }
+    var sheetInitialJoinCode by remember { mutableStateOf<String?>(null) }
     var pendingAmazonPlaylist by remember { mutableStateOf<ExternalPlaylistDetail?>(null) }
+
+    LaunchedEffect(pendingPartyCode) {
+        if (!pendingPartyCode.isNullOrBlank()) {
+            sheetInitialJoinCode = pendingPartyCode
+            showPartySheet = true
+            onConsumePendingPartyCode()
+        }
+    }
+
+    val openListeningParty: () -> Unit = {
+        sheetInitialJoinCode = null
+        showPartySheet = true
+    }
 
     val navigateAlbum: (String) -> Unit = { id ->
         navController.navigate("album/${Uri.encode(id)}")
@@ -157,7 +190,10 @@ fun NekoplayNavHost(
                         ) {
                             MiniPlayerBar(
                                 playback = playback,
-                                onExpand = { nowPlayingExpanded = true },
+                                onExpand = {
+                                    nowPlayingInitialPanel = NowPlayingPanel.PLAYER
+                                    nowPlayingExpanded = true
+                                },
                                 onTogglePlayPause = { playbackController.togglePlayPause() },
                                 onSkipPrevious = { playbackController.skipPrevious() },
                                 onSkipNext = { playbackController.skipNext() }
@@ -229,7 +265,9 @@ fun NekoplayNavHost(
                         onOpenExplore = { navController.navigate(TopDestination.EXPLORE.route) },
                         onOpenAlbum = navigateAlbum,
                         onOpenPlaylist = navigatePlaylist,
-                        onOpenArtist = navigateArtist
+                        onOpenArtist = navigateArtist,
+                        onOpenListeningParty = openListeningParty,
+                        activePartyCount = if (partyState.isInParty) partyState.members.size else 0
                     )
                 }
 
@@ -265,7 +303,8 @@ fun NekoplayNavHost(
                     SettingsScreen(
                         onOpenSignIn = navigateSignIn,
                         onOpenConnectedServices = navigateConnectedServices,
-                        onOpenMonochromeVerify = navigateMonochromeVerify
+                        onOpenMonochromeVerify = navigateMonochromeVerify,
+                        onOpenListeningParty = openListeningParty
                     )
                 }
 
@@ -395,7 +434,7 @@ fun NekoplayNavHost(
                         onVerified = {
                             navController.popBackStack()
                             scope.launch {
-                                snackbarHostState.showSnackbar("Monochrome lossless FLAC streaming unlocked!")
+                                snackbarHostState.showSnackbar("Lossless FLAC streaming enabled!")
                             }
                         },
                         onCancel = { navController.popBackStack() }
@@ -403,6 +442,17 @@ fun NekoplayNavHost(
                 }
             }
         }
+
+        // Lightweight Origin Island live lyric capsule pill when browsing outside Now Playing
+        OriginIslandLyricPill(
+            snapshot = liveLyric,
+            visible = showChrome && !nowPlayingExpanded,
+            onClick = {
+                nowPlayingInitialPanel = NowPlayingPanel.LYRICS
+                nowPlayingExpanded = true
+            },
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
 
         AnimatedVisibility(
             visible = nowPlayingExpanded,
@@ -422,11 +472,29 @@ fun NekoplayNavHost(
             ) + fadeOut(tween(if (motionEnabled) 200 else 0))
         ) {
             NowPlayingScreen(
+                initialPanel = nowPlayingInitialPanel,
                 onDismiss = { nowPlayingExpanded = false },
                 onOpenAlbum = navigateAlbum,
                 onOpenPlaylist = navigatePlaylist,
                 onOpenArtist = navigateArtist,
-                onOpenMonochromeVerify = navigateMonochromeVerify
+                onOpenMonochromeVerify = navigateMonochromeVerify,
+                onOpenListeningParty = openListeningParty
+            )
+        }
+
+        if (showPartySheet) {
+            ListeningPartySheet(
+                partyManager = listeningPartyManager,
+                savedDisplayName = appSettings.partyDisplayName,
+                savedRelayUrl = appSettings.partyRelayUrl,
+                initialJoinCode = sheetInitialJoinCode,
+                onSavePreferences = { name, relay ->
+                    scope.launch { settingsDataStore.updatePartyPreferences(name, relay) }
+                },
+                onDismiss = {
+                    showPartySheet = false
+                    sheetInitialJoinCode = null
+                }
             )
         }
 

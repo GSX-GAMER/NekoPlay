@@ -208,8 +208,16 @@ class NekoplayRepository @Inject constructor(
             playlists = dto.playlists.map { it.toDomain() },
             songsContinuation = dto.songsContinuation
         )
-        synchronized(searchCache) {
-            searchCache[normKey] = CachedSearch(mapped, System.currentTimeMillis())
+        val hasAnyResults = mapped.topResult != null ||
+            mapped.songs.isNotEmpty() ||
+            mapped.videos.isNotEmpty() ||
+            mapped.albums.isNotEmpty() ||
+            mapped.artists.isNotEmpty() ||
+            mapped.playlists.isNotEmpty()
+        if (hasAnyResults) {
+            synchronized(searchCache) {
+                searchCache[normKey] = CachedSearch(mapped, System.currentTimeMillis())
+            }
         }
         mapped
     }

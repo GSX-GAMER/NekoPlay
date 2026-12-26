@@ -201,7 +201,7 @@ class MusicPlaybackService : MediaSessionService() {
 
         // Register custom MediaNotification.Provider for Vivo/iQOO Origin Island + OPPO/Realme/OnePlus Fluid Cloud & Live Alerts
         setMediaNotificationProvider(
-            NekoMediaNotificationProvider(this) { openAppPendingIntent }
+            NekoMediaNotificationProvider(this, transportBridge) { openAppPendingIntent }
         )
 
         val bitmapLoader = CacheBitmapLoader(
@@ -215,6 +215,17 @@ class MusicPlaybackService : MediaSessionService() {
             .setSessionActivity(openAppIntent)
             .setBitmapLoader(bitmapLoader)
             .build()
+
+        // Refresh notification & Origin Island cleanly whenever synchronized lyrics advance to a new line.
+        transportBridge.onLiveLyricChanged = {
+            serviceScope.launch {
+                val session = mediaSession ?: return@launch
+                val p = session.player
+                if (p.currentMediaItem != null && p.playbackState != Player.STATE_IDLE) {
+                    onUpdateNotification(session, true)
+                }
+            }
+        }
 
         serviceScope.launch {
             settingsDataStore.settingsFlow.collectLatest { settings ->
@@ -252,6 +263,7 @@ class MusicPlaybackService : MediaSessionService() {
 
     @OptIn(UnstableApi::class)
     override fun onDestroy() {
+        transportBridge.onLiveLyricChanged = null
         OriginIslandHelper.resetLifecycle()
         serviceScope.cancel()
         mediaSession?.run {

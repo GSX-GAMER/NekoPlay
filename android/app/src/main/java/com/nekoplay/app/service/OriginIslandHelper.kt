@@ -43,7 +43,10 @@ data class MediaCapsulePayload(
     val durationMs: Long,
     val playbackSpeed: Float = 1.0f,
     val artwork: Bitmap? = null,
-    val contentIntent: PendingIntent? = null
+    val contentIntent: PendingIntent? = null,
+    val lyricLine: String? = null,
+    val lyricNextLine: String? = null,
+    val lyricSequence: Long = 0L
 )
 
 /**
@@ -83,6 +86,11 @@ object OriginIslandHelper {
     internal const val SUPERX_CLICK_INTENT_KEY = "notification.superx.clickIntent"
     internal const val SUPERX_KEEP_DURATION_KEY = "notification.superx.keepDuration"
     internal const val SUPERX_IS_PLAYING_KEY = "notification.superx.isPlaying"
+    internal const val SUPERX_LYRIC_KEY = "notification.superx.lyric"
+    internal const val SUPERX_LYRIC_NEXT_KEY = "notification.superx.lyricNext"
+    internal const val SUPERX_LYRIC_SEQ_KEY = "notification.superx.lyricSeq"
+    internal const val SUPERX_LYRIC_ANIMATION_KEY = "notification.superx.lyricAnimation"
+    internal const val VIVO_LYRIC_KEY = "origin_island_lyric"
 
     // Capsule sub-bundle keys read by Vivo OriginOS SystemUI
     internal const val CAPSULE_TYPE_KEY = "capsule_type"
@@ -225,6 +233,14 @@ object OriginIslandHelper {
     ): Bundle = Bundle().apply {
         val active = operation != OriginIslandOperation.END
         val isPlayingActive = payload.isPlaying && active
+        val activeLyric = if (isPlayingActive) payload.lyricLine?.trim()?.takeIf { it.isNotEmpty() } else null
+        val displayContent = activeLyric?.let { "♪ $it" } ?: payload.artist
+        val capsuleTitle = LyricsSyncEngine.formatCapsuleText(
+            lyricLine = activeLyric,
+            fallbackTitle = payload.title,
+            isPlaying = isPlayingActive,
+            maxChars = 28
+        )
 
         // 1. Official OriginOS SuperX / Atomic Island extras (`notification.superx.*`)
         putString(SUPERX_SCENE_KEY, VIVO_SCENE_MEDIA_PLAYBACK)
@@ -233,18 +249,28 @@ object OriginIslandHelper {
         putInt(SUPERX_TEMPLATE_KEY, 1)
         putBoolean(SUPERX_SHOW_CAPSULE_KEY, active)
         putString(SUPERX_TITLE_KEY, payload.title)
-        putString(SUPERX_CONTENT_KEY, payload.artist)
-        putString(SUPERX_SUBTITLE_KEY, payload.album?.takeIf { it.isNotBlank() } ?: payload.artist)
+        putString(SUPERX_CONTENT_KEY, displayContent)
+        putString(SUPERX_SUBTITLE_KEY, activeLyric ?: payload.album?.takeIf { it.isNotBlank() } ?: payload.artist)
         putBoolean(SUPERX_IS_PLAYING_KEY, isPlayingActive)
         putLong(SUPERX_KEEP_DURATION_KEY, 0L)
+        if (activeLyric != null) {
+            putString(SUPERX_LYRIC_KEY, activeLyric)
+            payload.lyricNextLine?.trim()?.takeIf { it.isNotEmpty() }?.let { putString(SUPERX_LYRIC_NEXT_KEY, it) }
+            putLong(SUPERX_LYRIC_SEQ_KEY, payload.lyricSequence)
+            putString(SUPERX_LYRIC_ANIMATION_KEY, "fade_slide")
+        }
         payload.contentIntent?.let { putParcelable(SUPERX_CLICK_INTENT_KEY, it) }
         payload.artwork?.let { putParcelable(SUPERX_ICON_KEY, it) }
 
         val capsuleBundle = Bundle().apply {
             putInt(CAPSULE_TYPE_KEY, 1)
-            putString(CAPSULE_TITLE_KEY, payload.title.take(24))
-            putString(CAPSULE_CONTENT_KEY, payload.artist.take(32))
+            putString(CAPSULE_TITLE_KEY, capsuleTitle)
+            putString(CAPSULE_CONTENT_KEY, displayContent.take(40))
             putBoolean(CAPSULE_PLAYING_KEY, isPlayingActive)
+            if (activeLyric != null) {
+                putString(SUPERX_LYRIC_KEY, activeLyric)
+                putLong(SUPERX_LYRIC_SEQ_KEY, payload.lyricSequence)
+            }
             payload.contentIntent?.let { putParcelable(CAPSULE_CLICK_INTENT_KEY, it) }
             payload.artwork?.let { putParcelable(CAPSULE_ICON_KEY, it) }
         }
@@ -256,7 +282,10 @@ object OriginIslandHelper {
         putString(VIVO_OPERATION_KEY, operation.wireName)
         putInt(VIVO_OP_CODE_KEY, operation.opCode)
         putString(VIVO_TITLE_KEY, payload.title)
-        putString(VIVO_SUBTITLE_KEY, payload.artist)
+        putString(VIVO_SUBTITLE_KEY, displayContent)
+        if (activeLyric != null) {
+            putString(VIVO_LYRIC_KEY, activeLyric)
+        }
         if (!payload.album.isNullOrBlank()) {
             putString(VIVO_ALBUM_KEY, payload.album)
         }
@@ -306,10 +335,26 @@ object OriginIslandHelper {
                     Notification.FLAG_NO_CLEAR) and
                     Notification.FLAG_AUTO_CANCEL.inv()
 
-                // Android 16 / OriginOS 6 Live Updates (Promoted Ongoing) standard extras
+                // Android 16 / OriginOS 6 Live Updates (Promoted Ongoing) + Notification Area Lyrics
                 notification.extras.putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true)
-                val shortLabel = payload.title.ifBlank { "Playing" }.take(24)
+                val shortLabel = LyricsSyncEngine.formatCapsuleText(
+                    lyricLine = payload.lyricLine,
+                    fallbackTitle = payload.title,
+                    isPlaying = payload.isPlaying,
+                    maxChars = 28
+                )
                 notification.extras.putString(EXTRA_SHORT_CRITICAL_TEXT, shortLabel)
+
+                val lyricSubText = if (payload.isPlaying) {
+                    LyricsSyncEngine.formatNotificationLyricSubText(payload.lyricLine)
+                } else {
+                    null
+                }
+                if (lyricSubText != null) {
+                    notification.extras.putCharSequence(NotificationCompat.EXTRA_SUB_TEXT, lyricSubText)
+                } else {
+                    notification.extras.remove(NotificationCompat.EXTRA_SUB_TEXT)
+                }
 
                 // Guarantee artwork & contentIntent are present on the base notification too
                 if (payload.artwork != null && !notification.extras.containsKey(NotificationCompat.EXTRA_LARGE_ICON)) {

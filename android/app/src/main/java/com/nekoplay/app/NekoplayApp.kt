@@ -9,6 +9,7 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.nekoplay.app.discord.DiscordPlaybackObserver
+import com.nekoplay.app.service.LyricsSurfaceCoordinator
 import dagger.hilt.android.HiltAndroidApp
 import okhttp3.OkHttpClient
 import javax.inject.Inject
@@ -26,12 +27,16 @@ class NekoplayApp : Application(), ImageLoaderFactory {
     lateinit var discordPlaybackObserver: DiscordPlaybackObserver
 
     @Inject
+    lateinit var lyricsSurfaceCoordinator: LyricsSurfaceCoordinator
+
+    @Inject
     lateinit var okHttpClient: OkHttpClient
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
         discordPlaybackObserver.start()
+        lyricsSurfaceCoordinator.start()
     }
 
     override fun newImageLoader(): ImageLoader {

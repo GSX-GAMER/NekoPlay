@@ -1,6 +1,7 @@
 package com.nekoplay.app.discord
 
 import android.util.Log
+import com.nekoplay.app.domain.StreamSource
 import com.nekoplay.app.domain.Track
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,7 +18,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Android implementation of [DiscordPresenceManager].
+ * Android implementation of [DiscordPresenceManager] (Opt-In Discord Activity Sync).
  *
  * Architectural notes (see `docs/ANDROID_ARCHITECTURE.md` §6):
  * - Discord's official Android app does NOT expose a desktop-style local IPC socket
@@ -25,10 +26,11 @@ import javax.inject.Singleton
  * - Nekoplay never requests Discord passwords/tokens and never calls unsupported private
  *   Discord Gateway APIs.
  * - When enabled without a local companion RPC bridge URL, this manager honestly reports
- *   [DiscordConnectionStatus.UnsupportedNativeOnAndroid].
- * - When the user opts in and configures a trusted local companion RPC bridge URL on their
- *   LAN (forwarding to desktop Discord IPC), Nekoplay publishes sanitized, user-selected
- *   currently playing metadata with throttling and safe failure isolation.
+ *   [DiscordConnectionStatus.UnsupportedNativeOnAndroid] while still keeping a live local
+ *   activity preview ready for Settings.
+ * - When the user opts in and configures a trusted companion RPC bridge URL, Nekoplay publishes
+ *   sanitized, user-selected now-playing activity metadata with throttling, exponential backoff,
+ *   and strict failure isolation so playback is never affected.
  */
 @Singleton
 class AndroidDiscordManager @Inject constructor(
@@ -41,6 +43,9 @@ class AndroidDiscordManager @Inject constructor(
     private val _connectionStatus = MutableStateFlow<DiscordConnectionStatus>(DiscordConnectionStatus.Disabled)
     override val connectionStatus: StateFlow<DiscordConnectionStatus> = _connectionStatus.asStateFlow()
 
+    private val _lastSyncedPresence = MutableStateFlow<DiscordPresence?>(null)
+    override val lastSyncedPresence: StateFlow<DiscordPresence?> = _lastSyncedPresence.asStateFlow()
+
     @Volatile
     private var activeSettings: DiscordSettings = DiscordSettings()
 
@@ -49,6 +54,15 @@ class AndroidDiscordManager @Inject constructor(
 
     @Volatile
     private var lastPositionMs: Long = 0L
+
+    @Volatile
+    private var lastDurationMs: Long = 0L
+
+    @Volatile
+    private var lastStream: StreamSource? = null
+
+    @Volatile
+    private var lastParty: DiscordPartyContext? = null
 
     @Volatile
     private var lastSentAtMs: Long = 0L
@@ -62,6 +76,7 @@ class AndroidDiscordManager @Inject constructor(
     override suspend fun connect(settings: DiscordSettings) {
         activeSettings = settings
         if (!settings.enabled) {
+            _lastSyncedPresence.value = null
             _connectionStatus.value = DiscordConnectionStatus.Disabled
             return
         }
@@ -70,13 +85,13 @@ class AndroidDiscordManager @Inject constructor(
             _connectionStatus.value = DiscordConnectionStatus.UnsupportedNativeOnAndroid
             return
         }
-        if (!bridgeUrl.startsWith("http://") && !bridgeUrl.startsWith("https://")) {
+        if (DiscordActivityFormatter.validateBridgeUrl(bridgeUrl) == null) {
             _connectionStatus.value = DiscordConnectionStatus.Error("Bridge URL must start with http:// or https://")
             return
         }
         consecutiveFailures = 0
         backoffUntilMs = 0L
-        _connectionStatus.value = DiscordConnectionStatus.Connected(bridgeUrl)
+        _connectionStatus.value = DiscordConnectionStatus.Connecting
     }
 
     override suspend fun disconnect() {
@@ -85,64 +100,136 @@ class AndroidDiscordManager @Inject constructor(
         }
         activeSettings = activeSettings.copy(enabled = false)
         lastTrack = null
+        _lastSyncedPresence.value = null
         _connectionStatus.value = DiscordConnectionStatus.Disabled
+    }
+
+    override suspend fun testConnection(settings: DiscordSettings): Result<String> {
+        activeSettings = settings
+        if (!settings.enabled) {
+            _connectionStatus.value = DiscordConnectionStatus.Disabled
+            return Result.failure(IllegalStateException("Discord Activity Sync is disabled"))
+        }
+        val bridgeUrl = settings.companionBridgeUrl.trim()
+        if (bridgeUrl.isEmpty()) {
+            _connectionStatus.value = DiscordConnectionStatus.UnsupportedNativeOnAndroid
+            return Result.failure(
+                IllegalStateException("Enter a local companion RPC bridge URL (Android Discord has no native local IPC socket)")
+            )
+        }
+        if (DiscordActivityFormatter.validateBridgeUrl(bridgeUrl) == null) {
+            val msg = "Bridge URL must start with http:// or https://"
+            _connectionStatus.value = DiscordConnectionStatus.Error(msg)
+            return Result.failure(IllegalArgumentException(msg))
+        }
+
+        _connectionStatus.value = DiscordConnectionStatus.Connecting
+        val probePayload = _lastSyncedPresence.value ?: DiscordPresence(
+            applicationName = "Nekoplay",
+            details = "Connected to Nekoplay",
+            state = "Ready to sync",
+            isPlaying = false
+        )
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val request = Request.Builder()
+                    .url(bridgeUrl)
+                    .post(json.encodeToString(probePayload).toRequestBody(jsonMediaType))
+                    .build()
+                okHttpClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("Bridge returned HTTP ${resp.code}")
+                    }
+                }
+                consecutiveFailures = 0
+                backoffUntilMs = 0L
+                lastSentAtMs = System.currentTimeMillis()
+                _connectionStatus.value = DiscordConnectionStatus.Connected(bridgeUrl)
+                "Connected to $bridgeUrl"
+            }.onFailure { err ->
+                val reason = err.message ?: "Companion bridge unreachable"
+                _connectionStatus.value = DiscordConnectionStatus.Error(reason)
+            }
+        }
     }
 
     override suspend fun updatePresence(
         track: Track,
         positionMs: Long,
         isPlaying: Boolean,
-        settings: DiscordSettings
+        settings: DiscordSettings,
+        durationMs: Long,
+        stream: StreamSource?,
+        party: DiscordPartyContext?,
+        forceImmediate: Boolean
     ) {
         activeSettings = settings
         lastTrack = track
         lastPositionMs = positionMs
+        lastDurationMs = durationMs
+        lastStream = stream
+        lastParty = party
 
         if (!settings.enabled) {
+            _lastSyncedPresence.value = null
             _connectionStatus.value = DiscordConnectionStatus.Disabled
             return
         }
+
+        if (!isPlaying && !settings.showWhenPaused) {
+            _lastSyncedPresence.value = null
+            clearPresence()
+            return
+        }
+
+        val payload = DiscordActivityFormatter.buildPresence(
+            track = track,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            isPlaying = isPlaying,
+            settings = settings,
+            stream = stream,
+            party = party
+        )
+        _lastSyncedPresence.value = payload
+
         val bridgeUrl = settings.companionBridgeUrl.trim()
         if (bridgeUrl.isEmpty()) {
             _connectionStatus.value = DiscordConnectionStatus.UnsupportedNativeOnAndroid
             return
         }
-
-        val now = System.currentTimeMillis()
-        if (now < backoffUntilMs) return
-        if (now - lastSentAtMs < MIN_UPDATE_INTERVAL_MS) return
-
-        val startTs = if (isPlaying && settings.showPlaybackProgress) now - positionMs else null
-        val endTs = if (isPlaying && settings.showPlaybackProgress && track.durationMs > 0L) {
-            startTs?.plus(track.durationMs)
-        } else {
-            null
+        if (DiscordActivityFormatter.validateBridgeUrl(bridgeUrl) == null) {
+            _connectionStatus.value = DiscordConnectionStatus.Error("Bridge URL must start with http:// or https://")
+            return
         }
 
-        val payload = DiscordPresence(
-            applicationName = "Nekoplay",
-            songTitle = if (settings.showSongTitle) track.title else null,
-            artistName = if (settings.showArtist) track.artistLine else null,
-            albumName = if (settings.showAlbum) track.albumName else null,
-            artworkUrl = track.thumbnailUrl,
-            isPlaying = isPlaying,
-            positionMs = positionMs,
-            durationMs = track.durationMs,
-            startTimestampMs = startTs,
-            endTimestampMs = endTs
-        )
+        val now = System.currentTimeMillis()
+        if (!forceImmediate) {
+            if (now < backoffUntilMs) return
+            if (now - lastSentAtMs < MIN_UPDATE_INTERVAL_MS) return
+        }
 
         postToBridge(bridgeUrl, json.encodeToString(payload))
     }
 
     override suspend fun updatePlaybackState(isPlaying: Boolean) {
         val track = lastTrack ?: return
-        updatePresence(track, lastPositionMs, isPlaying, activeSettings)
+        updatePresence(
+            track = track,
+            positionMs = lastPositionMs,
+            isPlaying = isPlaying,
+            settings = activeSettings,
+            durationMs = lastDurationMs,
+            stream = lastStream,
+            party = lastParty,
+            forceImmediate = true
+        )
     }
 
     override suspend fun clearPresence() {
+        _lastSyncedPresence.value = null
         val bridgeUrl = activeSettings.companionBridgeUrl.trim()
-        if (bridgeUrl.isEmpty() || (!bridgeUrl.startsWith("http://") && !bridgeUrl.startsWith("https://"))) {
+        if (DiscordActivityFormatter.validateBridgeUrl(bridgeUrl) == null) {
             return
         }
         withContext(Dispatchers.IO) {
@@ -171,6 +258,7 @@ class AndroidDiscordManager @Inject constructor(
                     }
                 }
                 consecutiveFailures = 0
+                backoffUntilMs = 0L
                 lastSentAtMs = System.currentTimeMillis()
                 _connectionStatus.value = DiscordConnectionStatus.Connected(url)
             }.onFailure { err ->

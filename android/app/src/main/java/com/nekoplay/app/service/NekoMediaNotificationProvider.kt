@@ -19,6 +19,7 @@ import androidx.media3.session.MediaSession
 import coil.imageLoader
 import coil.request.ImageRequest
 import com.google.common.collect.ImmutableList
+import com.nekoplay.app.player.PlaybackTransportBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,6 +38,7 @@ import kotlinx.coroutines.launch
 @OptIn(UnstableApi::class)
 class NekoMediaNotificationProvider(
     private val context: Context,
+    private val transportBridge: PlaybackTransportBridge,
     private val contentIntentProvider: () -> PendingIntent?
 ) : MediaNotification.Provider {
 
@@ -157,7 +159,10 @@ class NekoMediaNotificationProvider(
                 durationMs = durationMs,
                 playbackSpeed = player.playbackParameters.speed,
                 artwork = artworkBitmap,
-                contentIntent = contentIntentProvider() ?: mediaNotification.notification.contentIntent
+                contentIntent = contentIntentProvider() ?: mediaNotification.notification.contentIntent,
+                lyricLine = transportBridge.activeLyricLine,
+                lyricNextLine = transportBridge.activeLyricNextLine,
+                lyricSequence = transportBridge.activeLyricSeq
             )
         } else {
             null

@@ -144,10 +144,7 @@ class SearchViewModel @Inject constructor(
 
     fun formatBadgeForTrack(track: Track, flacTracks: List<Track>, defaultCodec: String): String {
         repository.getCachedFormatTag(track.id)?.let { return it }
-        if (track.id.startsWith("arch:")) {
-            return "FREE FLAC"
-        }
-        if (track.id.startsWith("mono:")) {
+        if (track.id.startsWith("arch:") || track.id.startsWith("mono:")) {
             return if (track.albumName?.contains("Hi-Res", ignoreCase = true) == true) {
                 "HI-RES FLAC"
             } else {
@@ -229,11 +226,13 @@ class SearchViewModel @Inject constructor(
             settingsDataStore.addRecentSearch(q)
             val settings = settingsDataStore.settingsFlow.first()
 
-            // Parallel search: race YouTube Music AND Monochrome FLAC simultaneously so the FLAC tab
+            // Parallel search: race YouTube Music AND Lossless FLAC simultaneously so the FLAC tab
             // and song format badges populate instantly without blocking primary search results!
             val ytDeferred = async { repository.search(q) }
+            val flacDeferred = async { repository.searchMonochrome(q, settings.monochromeInstanceUrl) }
+
             flacSearchJob = launch {
-                repository.searchMonochrome(q, settings.monochromeInstanceUrl)
+                flacDeferred.await()
                     .onSuccess { list ->
                         if (searchGen.get() == gen) {
                             _uiState.update {
@@ -256,12 +255,66 @@ class SearchViewModel @Inject constructor(
                 .onSuccess { res ->
                     if (searchGen.get() == gen) {
                         _uiState.update { it.copy(loading = false, results = res, error = null) }
+                        // Smart second-pass FLAC lookup: if direct FLAC search came back empty due to
+                        // severe typo/wording, re-search FLAC using the top matched song's exact title + artist!
+                        val directFlac = flacDeferred.await().getOrDefault(emptyList())
+                        if (directFlac.isEmpty() && searchGen.get() == gen) {
+                            val topSong = res.songs.firstOrNull()
+                                ?: (res.topResult?.target as? CardTarget.Song)?.track
+                            if (topSong != null) {
+                                val smartQuery = "${topSong.title} ${topSong.artists.firstOrNull()?.name ?: topSong.artistLine}".trim()
+                                if (smartQuery.isNotBlank() && !smartQuery.equals(q, ignoreCase = true)) {
+                                    _uiState.update { it.copy(loadingFlac = true) }
+                                    repository.searchMonochrome(smartQuery, settings.monochromeInstanceUrl)
+                                        .onSuccess { smartList ->
+                                            if (searchGen.get() == gen) {
+                                                _uiState.update {
+                                                    it.copy(
+                                                        loadingFlac = false,
+                                                        flacTracks = smartList,
+                                                        flacSearchedQuery = smartQuery
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        .onFailure {
+                                            if (searchGen.get() == gen) {
+                                                _uiState.update { it.copy(loadingFlac = false) }
+                                            }
+                                        }
+                                }
+                            }
+                        }
                     }
                 }
                 .onFailure { err ->
                     if (searchGen.get() == gen) {
-                        _uiState.update {
-                            it.copy(loading = false, error = err.message ?: "Search failed — tap Try again")
+                        val fallbackFlac = flacDeferred.await().getOrDefault(emptyList())
+                        if (fallbackFlac.isNotEmpty()) {
+                            // Never hide valid FLAC search results when primary search has a hiccup!
+                            _uiState.update {
+                                it.copy(
+                                    loading = false,
+                                    loadingFlac = false,
+                                    flacTracks = fallbackFlac,
+                                    flacSearchedQuery = q,
+                                    results = SearchResults(
+                                        query = q,
+                                        topResult = null,
+                                        songs = emptyList(),
+                                        videos = emptyList(),
+                                        albums = emptyList(),
+                                        artists = emptyList(),
+                                        playlists = emptyList(),
+                                        songsContinuation = null
+                                    ),
+                                    error = null
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(loading = false, error = err.message ?: "Search failed — tap Try again")
+                            }
                         }
                     }
                 }
@@ -464,7 +517,9 @@ fun SearchScreen(
                     res.videos.isEmpty() &&
                     res.albums.isEmpty() &&
                     res.artists.isEmpty() &&
-                    res.playlists.isEmpty()
+                    res.playlists.isEmpty() &&
+                    uiState.flacTracks.isEmpty() &&
+                    !uiState.loadingFlac
 
                 if (noMatches) {
                     EmptyView(
@@ -571,9 +626,9 @@ fun SearchScreen(
                                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text("Lossless FLAC (Monochrome + Open Archive)", style = MaterialTheme.typography.titleLarge)
+                                    Text("Lossless FLAC", style = MaterialTheme.typography.titleLarge)
                                     Text(
-                                        text = "FREE FLAC tracks play native lossless immediately · Monochrome tracks stream 16/24-bit FLAC once verified (with seamless YouTube Music fallback)",
+                                        text = "16-bit & 24-bit lossless FLAC audio with automatic Opus/AAC fallback",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -593,12 +648,12 @@ fun SearchScreen(
                                             ) {
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(
-                                                        "Unlock Direct Lossless FLAC",
+                                                        "Enable Lossless FLAC",
                                                         style = MaterialTheme.typography.titleSmall,
                                                         color = MaterialTheme.colorScheme.onTertiaryContainer
                                                     )
                                                     Text(
-                                                        "Complete Monochrome's 1-step check to stream native FLAC (tapping plays via YouTube Music until verified).",
+                                                        "Complete a quick 1-step check to stream native 16/24-bit FLAC (plays in Opus/AAC until enabled).",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
                                                     )
@@ -608,7 +663,7 @@ fun SearchScreen(
                                                     shape = CircleShape,
                                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                                                 ) {
-                                                    Text("Verify", style = MaterialTheme.typography.labelMedium)
+                                                    Text("Enable", style = MaterialTheme.typography.labelMedium)
                                                 }
                                             }
                                         }
@@ -654,11 +709,11 @@ fun SearchScreen(
                                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
                                                 Text(
-                                                    "No Monochrome FLAC results reached",
+                                                    "No FLAC matches found yet",
                                                     style = MaterialTheme.typography.titleSmall
                                                 )
                                                 Text(
-                                                    "Public Monochrome mirrors may be filtered by your network DNS. You can set a custom Monochrome / HiFi instance in Settings → Secondary FLAC Source, or play from Songs (automatic FLAC upgrade + YouTube Music fallback).",
+                                                    "Check your connection or tap Retry below. You can also play from Songs or configure a custom lossless server in Settings → Lossless FLAC Audio.",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )

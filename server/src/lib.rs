@@ -8,7 +8,9 @@ use std::cell::{Cell, RefCell};
 use worker::*;
 
 const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-const MAX_MEMBERS: usize = 16;
+const MAX_MEMBERS: usize = 8;
+const MAX_CHAT_HISTORY: usize = 40;
+const MAX_CHAT_LEN: usize = 280;
 const MAX_FRAME: usize = 256 * 1024;
 const GRACE_MS: i64 = 5 * 60 * 1000;
 const BURST: f64 = 20.0;
@@ -151,14 +153,21 @@ impl DurableObject for Room {
         // The newest tick any member holds; the one saved with the last state if none does.
         let latest = |m: &&(WebSocket, Member)| m.1.tick.as_ref().and_then(|t| t["ts"].as_u64());
         let tick = members.iter().max_by_key(latest).and_then(|(_, m)| m.tick.clone());
+        let chat_history: Vec<Value> = storage
+            .get::<String>("chat")
+            .await?
+            .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+            .unwrap_or_default();
         send(&ws, &json!({
             "t": "welcome", "you": me.id, "host": meta.host, "control": meta.control, "queue": !meta.no_queue,
+            "max_members": MAX_MEMBERS,
             "members": list, "now": now as u64,
             "state": stored(storage.get("state").await?),
             "tick": match tick {
                 Some(t) => Some(t),
                 None => stored(storage.get("tick").await?),
             },
+            "chat": chat_history,
         }));
         // The newcomer already has the list in its welcome.
         let update = json!({ "t": "members", "host": meta.host, "members": list });
@@ -270,6 +279,34 @@ impl DurableObject for Room {
                 if let Some((host, _)) = self.members(None).iter().find(|(_, x)| x.id == meta.host) {
                     send(host, &fwd);
                 }
+            }
+            "chat" => {
+                let Some(clean) = m.get("text").and_then(Value::as_str).and_then(clean_chat_text) else {
+                    return error(&ws, "bad", "empty or invalid chat message");
+                };
+                let entry = json!({
+                    "id": random_id(),
+                    "from": me.id,
+                    "name": me.name,
+                    "text": clean,
+                    "ts": now as u64,
+                });
+                let mut history: Vec<Value> = storage
+                    .get::<String>("chat")
+                    .await?
+                    .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+                    .unwrap_or_default();
+                history.push(entry.clone());
+                if history.len() > MAX_CHAT_HISTORY {
+                    let drop_count = history.len() - MAX_CHAT_HISTORY;
+                    history.drain(0..drop_count);
+                }
+                storage.put("chat", serde_json::to_string(&history)?).await?;
+                let mut outbound = entry;
+                if let Some(obj) = outbound.as_object_mut() {
+                    obj.insert("t".into(), "chat".into());
+                }
+                self.broadcast(&outbound, None);
             }
             "bye" => {
                 self.leave(&ws).await?;
@@ -428,6 +465,18 @@ fn clean_name(raw: &str) -> String {
         "" => "Guest".into(),
         n => n.into(),
     }
+}
+
+/// Sanitized party chat text: control chars stripped, trimmed, non-empty, capped at MAX_CHAT_LEN.
+fn clean_chat_text(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed: String = cleaned.trim().chars().take(MAX_CHAT_LEN).collect();
+    let final_text = trimmed.trim_end();
+    (!final_text.is_empty()).then(|| final_text.to_owned())
 }
 
 fn is_num(v: Option<&Value>) -> bool {

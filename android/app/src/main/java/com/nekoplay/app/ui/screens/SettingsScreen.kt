@@ -68,6 +68,8 @@ import com.nekoplay.app.domain.EqPreset
 import com.nekoplay.app.domain.MonochromeStatus
 import com.nekoplay.app.domain.NekoThemePreset
 import com.nekoplay.app.domain.RefreshRateMode
+import com.nekoplay.app.party.ListeningPartyManager
+import com.nekoplay.app.party.PartyProtocol
 import com.nekoplay.app.player.PlaybackController
 import com.nekoplay.app.repository.NekoplayRepository
 import com.nekoplay.app.service.OriginIslandHelper
@@ -92,7 +94,8 @@ class SettingsViewModel @Inject constructor(
     private val settingsDataStore: SettingsDataStore,
     private val repository: NekoplayRepository,
     val playbackController: PlaybackController,
-    val discordManager: DiscordPresenceManager
+    val discordManager: DiscordPresenceManager,
+    val listeningPartyManager: ListeningPartyManager
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsDataStore.settingsFlow
@@ -101,6 +104,8 @@ class SettingsViewModel @Inject constructor(
     val account = repository.account
     val downloads = repository.downloads
     val discordStatus = discordManager.connectionStatus
+    val lastDiscordPresence = discordManager.lastSyncedPresence
+    val partyState = listeningPartyManager.state
 
     val eqPresets: List<EqPreset> = repository.getEqPresets()
     val eqBandsHz: List<Float> = repository.getEqBandsHz()
@@ -134,9 +139,9 @@ class SettingsViewModel @Inject constructor(
     fun setMonochromeInstanceUrl(url: String) = viewModelScope.launch {
         settingsDataStore.setMonochromeInstanceUrl(url)
         _statusToast.value = if (url.isBlank()) {
-            "Using automatic Monochrome mirror discovery"
+            "Using automatic lossless FLAC servers"
         } else {
-            "Saved custom Monochrome HiFi instance"
+            "Saved custom lossless FLAC server"
         }
     }
 
@@ -190,6 +195,15 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun testDiscordBridge(discord: DiscordSettings) = viewModelScope.launch {
+        settingsDataStore.updateDiscord(discord)
+        val result = discordManager.testConnection(discord)
+        _statusToast.value = result.fold(
+            onSuccess = { it },
+            onFailure = { "Discord bridge check failed: ${it.message ?: "unreachable"}" }
+        )
+    }
+
     fun loadChannels() = viewModelScope.launch {
         repository.getChannels().onSuccess { _channels.value = it }
     }
@@ -222,6 +236,7 @@ fun SettingsScreen(
     onOpenSignIn: () -> Unit,
     onOpenConnectedServices: () -> Unit,
     onOpenMonochromeVerify: () -> Unit = {},
+    onOpenListeningParty: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val settings by viewModel.settings.collectAsState()
@@ -229,6 +244,8 @@ fun SettingsScreen(
     val downloads by viewModel.downloads.collectAsState()
     val channels by viewModel.channels.collectAsState()
     val discordStatus by viewModel.discordStatus.collectAsState()
+    val lastDiscordPresence by viewModel.lastDiscordPresence.collectAsState()
+    val partyState by viewModel.partyState.collectAsState()
     val statusToast by viewModel.statusToast.collectAsState()
     val hasLbToken by viewModel.hasLbToken.collectAsState()
     val monochromeStatus by viewModel.monochromeStatus.collectAsState()
@@ -443,21 +460,21 @@ fun SettingsScreen(
                 }
             }
 
-            // ---- Secondary Lossless FLAC Source (Monochrome) ----
+            // ---- Lossless FLAC Audio ----
             item(key = "monochrome_flac") {
                 var flacSessionActive by remember { mutableStateOf(MonochromeSessionHelper.hasActiveSession(context)) }
-                SettingsCard("Secondary Lossless FLAC Source (Monochrome)") {
+                SettingsCard("Lossless FLAC Audio") {
                     Text(
-                        text = "Searches live via apiv2.monochrome.st and streams 16-bit / 24-bit Hi-Res FLAC with automatic fallback to YouTube Music.",
+                        text = "Streams 16-bit & 24-bit Hi-Res FLAC audio with automatic fallback to Opus/AAC.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
                         text = if (flacSessionActive) {
-                            "Monochrome FLAC Session: Active ✓"
+                            "Lossless FLAC Session: Active ✓"
                         } else {
-                            "Monochrome FLAC Session: Not verified yet (verify once for lossless streaming)"
+                            "Lossless FLAC Session: Verification needed for full catalog FLAC"
                         },
                         style = NekoMonoStyle,
                         color = if (flacSessionActive) {
@@ -469,7 +486,7 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = onOpenMonochromeVerify) {
-                            Text(if (flacSessionActive) "Re-verify Monochrome" else "Verify Monochrome FLAC")
+                            Text(if (flacSessionActive) "Re-verify FLAC" else "Enable Lossless FLAC")
                         }
                         if (flacSessionActive) {
                             OutlinedButton(onClick = {
@@ -489,15 +506,15 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     ToggleRow(
-                        title = "Prefer Lossless FLAC (Monochrome)",
-                        subtitle = "Match played songs to FLAC first; falls back to YouTube Music seamlessly",
+                        title = "Prefer Lossless FLAC",
+                        subtitle = "Play songs in 16/24-bit FLAC automatically; falls back to Opus/AAC if unavailable",
                         checked = settings.preferFlac,
                         onCheckedChange = viewModel::setPreferFlac
                     )
                     if (settings.preferFlac) {
                         ToggleRow(
                             title = "Hi-Res 24-bit FLAC (DASH)",
-                            subtitle = "Request HI_RES_LOSSLESS up to 24-bit / 192 kHz when available",
+                            subtitle = "Request 24-bit / up to 192 kHz Hi-Res FLAC when available",
                             checked = settings.hiResFlac,
                             onCheckedChange = viewModel::setHiResFlac
                         )
@@ -505,21 +522,21 @@ fun SettingsScreen(
                         OutlinedTextField(
                             value = customMonoUrl,
                             onValueChange = { customMonoUrl = it },
-                            label = { Text("Custom Monochrome / HiFi Instance URL (Optional)") },
-                            placeholder = { Text("https://api.monochrome.tf or local hifi-api") },
+                            label = { Text("Custom Lossless Server URL (Optional)") },
+                            placeholder = { Text("https://your-flac-server.example") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         Spacer(Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = { viewModel.setMonochromeInstanceUrl(customMonoUrl) }) {
-                                Text("Save Instance")
+                                Text("Save Server")
                             }
                             OutlinedButton(
                                 onClick = { viewModel.testMonochromeMirrors(customMonoUrl) },
                                 enabled = !testingMonochrome
                             ) {
-                                Text(if (testingMonochrome) "Testing…" else "Test Mirrors")
+                                Text(if (testingMonochrome) "Testing…" else "Test Connection")
                             }
                         }
                         monochromeStatus?.let { st ->
@@ -778,21 +795,47 @@ fun SettingsScreen(
                 }
             }
 
-            // ---- Discord Rich Presence (Opt-in) ----
+            // ---- Listening Party (Up to 8 listeners + compact chat) ----
+            item(key = "listening_party") {
+                SettingsCard("Listening Party") {
+                    Text(
+                        text = if (partyState.isInParty) {
+                            "Active party ${partyState.roomCode ?: ""} · ${partyState.members.size}/${PartyProtocol.MAX_PARTICIPANTS} listeners"
+                        } else {
+                            "Create or join a synchronized listening party with up to ${PartyProtocol.MAX_PARTICIPANTS} participants, invite links, and compact party chat."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (partyState.isInParty) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = onOpenListeningParty,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (partyState.isInParty) "Open Active Party & Chat" else "Create or Join Listening Party")
+                    }
+                }
+            }
+
+            // ---- Discord Activity Sync (Opt-in) ----
             item(key = "discord") {
                 val dc = settings.discord
-                SettingsCard("Discord Rich Presence (Opt-In)") {
+                SettingsCard("Discord Activity Sync (Opt-In)") {
                     ToggleRow(
-                        title = "Enable Discord synchronization",
-                        subtitle = "Publishes currently playing track metadata when a supported bridge is connected",
+                        title = "Enable Discord Activity Sync",
+                        subtitle = "Sync now-playing track, audio quality, progress, and party status when a companion bridge is available",
                         checked = dc.enabled,
                         onCheckedChange = { viewModel.updateDiscord(dc.copy(enabled = it)) }
                     )
 
                     val statusText = when (val st = discordStatus) {
-                        DiscordConnectionStatus.Disabled -> "Status: Disabled"
+                        DiscordConnectionStatus.Disabled -> "Status: Disabled (opt-in)"
                         DiscordConnectionStatus.UnsupportedNativeOnAndroid ->
-                            "Status: Native Discord IPC is not exposed by Discord Android. Configure a local companion bridge URL below to forward presence to desktop Discord."
+                            "Status: Native Discord IPC is not exposed by Discord Android. Configure a local companion bridge URL below to forward activity to desktop Discord."
                         DiscordConnectionStatus.Connecting -> "Status: Connecting…"
                         is DiscordConnectionStatus.Connected -> "Status: Connected to ${st.endpoint}"
                         is DiscordConnectionStatus.Error -> "Status: Disconnected (${st.reason}) — music playback continues normally"
@@ -804,20 +847,66 @@ fun SettingsScreen(
                     )
 
                     if (dc.enabled) {
+                        lastDiscordPresence?.let { presence ->
+                            Spacer(Modifier.height(10.dp))
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "ACTIVITY PREVIEW · ${presence.activityType.uppercase()}",
+                                        style = NekoMonoStyle,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                    Text(
+                                        text = presence.details ?: "Listening to music",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    if (!presence.state.isNullOrBlank()) {
+                                        Text(
+                                            text = presence.state,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (!presence.largeImageText.isNullOrBlank()) {
+                                        Text(
+                                            text = presence.largeImageText,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = bridgeUrlInput,
                             onValueChange = { bridgeUrlInput = it },
-                            label = { Text("Local Companion RPC Bridge URL (optional)") },
+                            label = { Text("Companion RPC Bridge URL (optional)") },
                             placeholder = { Text("http://192.168.1.10:8942/presence") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Spacer(Modifier.height(6.dp))
-                        OutlinedButton(onClick = {
-                            viewModel.updateDiscord(dc.copy(companionBridgeUrl = bridgeUrlInput.trim()))
-                        }) {
-                            Text("Save bridge endpoint")
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = {
+                                viewModel.updateDiscord(dc.copy(companionBridgeUrl = bridgeUrlInput.trim()))
+                            }) {
+                                Text("Save Bridge")
+                            }
+                            Button(onClick = {
+                                viewModel.testDiscordBridge(dc.copy(companionBridgeUrl = bridgeUrlInput.trim()))
+                            }) {
+                                Text("Test Connection")
+                            }
                         }
                         ToggleRow("Show song title", null, dc.showSongTitle) {
                             viewModel.updateDiscord(dc.copy(showSongTitle = it))
@@ -830,6 +919,15 @@ fun SettingsScreen(
                         }
                         ToggleRow("Show playback progress", null, dc.showPlaybackProgress) {
                             viewModel.updateDiscord(dc.copy(showPlaybackProgress = it))
+                        }
+                        ToggleRow("Show while paused", "Keep activity visible as Paused instead of clearing immediately", dc.showWhenPaused) {
+                            viewModel.updateDiscord(dc.copy(showWhenPaused = it))
+                        }
+                        ToggleRow("Show audio format", "Display FLAC / Opus quality badge in Discord activity", dc.showAudioFormat) {
+                            viewModel.updateDiscord(dc.copy(showAudioFormat = it))
+                        }
+                        ToggleRow("Show Listening Party status", "Include room size (N/8) when in a party", dc.showPartyStatus) {
+                            viewModel.updateDiscord(dc.copy(showPartyStatus = it))
                         }
                         ToggleRow("Clear presence on exit", null, dc.clearOnExit) {
                             viewModel.updateDiscord(dc.copy(clearOnExit = it))

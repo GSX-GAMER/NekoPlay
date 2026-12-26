@@ -14,8 +14,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -1120,6 +1122,7 @@ fun AeriKaraokeWordLine(
     style: TextStyle,
     enabled: Boolean,
     onClick: () -> Unit,
+    onDoubleTap: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val leadPosMs = positionMs + AeriMotionMath.KARAOKE_RICHSYNC_OFFSET_MS
@@ -1151,12 +1154,23 @@ fun AeriKaraokeWordLine(
         }
     }
 
+    val tapModifier = if (onDoubleTap != null) {
+        Modifier.pointerInput(enabled, onClick, onDoubleTap) {
+            detectTapGestures(
+                onTap = { if (enabled) onClick() },
+                onDoubleTap = { onDoubleTap() }
+            )
+        }
+    } else {
+        Modifier.clickable(enabled = enabled, onClick = onClick)
+    }
+
     Text(
         text = annotated,
         style = style,
         modifier = modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onClick)
+            .then(tapModifier)
     )
 }
 

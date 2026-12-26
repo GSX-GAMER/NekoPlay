@@ -43,6 +43,8 @@ data class AppSettings(
     val listenBrainzEnabled: Boolean = false,
     val listenBrainzServerUrl: String = "",
     val recentSearches: List<String> = emptyList(),
+    val partyDisplayName: String = "",
+    val partyRelayUrl: String = "",
     val dsp: DspSettings = DspSettings(),
     val discord: DiscordSettings = DiscordSettings()
 )
@@ -84,14 +86,21 @@ class SettingsDataStore @Inject constructor(
         val BALANCE = intPreferencesKey("dsp_balance")
         val LIMITER = booleanPreferencesKey("dsp_limiter")
 
-        // Discord Rich Presence (opt-in)
+        // Discord Activity Sync (opt-in)
         val DISCORD_ENABLED = booleanPreferencesKey("discord_enabled")
         val DISCORD_SHOW_TITLE = booleanPreferencesKey("discord_show_title")
         val DISCORD_SHOW_ARTIST = booleanPreferencesKey("discord_show_artist")
         val DISCORD_SHOW_ALBUM = booleanPreferencesKey("discord_show_album")
         val DISCORD_SHOW_PROGRESS = booleanPreferencesKey("discord_show_progress")
+        val DISCORD_SHOW_WHEN_PAUSED = booleanPreferencesKey("discord_show_when_paused")
+        val DISCORD_SHOW_AUDIO_FORMAT = booleanPreferencesKey("discord_show_audio_format")
+        val DISCORD_SHOW_PARTY_STATUS = booleanPreferencesKey("discord_show_party_status")
         val DISCORD_CLEAR_ON_EXIT = booleanPreferencesKey("discord_clear_on_exit")
         val DISCORD_BRIDGE_URL = stringPreferencesKey("discord_bridge_url")
+
+        // Listening Party preferences
+        val PARTY_DISPLAY_NAME = stringPreferencesKey("party_display_name")
+        val PARTY_RELAY_URL = stringPreferencesKey("party_relay_url")
     }
 
     val settingsFlow: Flow<AppSettings> = context.nekoplayDataStore.data.map { prefs ->
@@ -136,6 +145,8 @@ class SettingsDataStore @Inject constructor(
             listenBrainzEnabled = prefs[Keys.LB_ENABLED] ?: false,
             listenBrainzServerUrl = prefs[Keys.LB_SERVER] ?: "",
             recentSearches = recent,
+            partyDisplayName = prefs[Keys.PARTY_DISPLAY_NAME] ?: "",
+            partyRelayUrl = prefs[Keys.PARTY_RELAY_URL] ?: "",
             dsp = DspSettings(
                 eqEnabled = prefs[Keys.EQ_ENABLED] ?: false,
                 eqPresetName = prefs[Keys.EQ_PRESET] ?: "Flat",
@@ -154,6 +165,9 @@ class SettingsDataStore @Inject constructor(
                 showArtist = prefs[Keys.DISCORD_SHOW_ARTIST] ?: true,
                 showAlbum = prefs[Keys.DISCORD_SHOW_ALBUM] ?: true,
                 showPlaybackProgress = prefs[Keys.DISCORD_SHOW_PROGRESS] ?: true,
+                showWhenPaused = prefs[Keys.DISCORD_SHOW_WHEN_PAUSED] ?: true,
+                showAudioFormat = prefs[Keys.DISCORD_SHOW_AUDIO_FORMAT] ?: true,
+                showPartyStatus = prefs[Keys.DISCORD_SHOW_PARTY_STATUS] ?: true,
                 clearOnExit = prefs[Keys.DISCORD_CLEAR_ON_EXIT] ?: true,
                 companionBridgeUrl = prefs[Keys.DISCORD_BRIDGE_URL] ?: ""
             )
@@ -280,8 +294,18 @@ class SettingsDataStore @Inject constructor(
             it[Keys.DISCORD_SHOW_ARTIST] = discord.showArtist
             it[Keys.DISCORD_SHOW_ALBUM] = discord.showAlbum
             it[Keys.DISCORD_SHOW_PROGRESS] = discord.showPlaybackProgress
+            it[Keys.DISCORD_SHOW_WHEN_PAUSED] = discord.showWhenPaused
+            it[Keys.DISCORD_SHOW_AUDIO_FORMAT] = discord.showAudioFormat
+            it[Keys.DISCORD_SHOW_PARTY_STATUS] = discord.showPartyStatus
             it[Keys.DISCORD_CLEAR_ON_EXIT] = discord.clearOnExit
             it[Keys.DISCORD_BRIDGE_URL] = discord.companionBridgeUrl.trim()
+        }
+    }
+
+    suspend fun updatePartyPreferences(displayName: String, relayUrl: String) {
+        context.nekoplayDataStore.edit {
+            it[Keys.PARTY_DISPLAY_NAME] = displayName.trim()
+            it[Keys.PARTY_RELAY_URL] = relayUrl.trim()
         }
     }
 }

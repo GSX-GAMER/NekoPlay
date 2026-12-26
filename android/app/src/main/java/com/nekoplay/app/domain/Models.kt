@@ -21,10 +21,10 @@ enum class AudioFormatChoice(
     val subtitle: String,
     val badge: String
 ) {
-    HI_RES_FLAC("Hi-Res FLAC (24-bit)", "Searches Monochrome lossless 24-bit FLAC", "HI-RES FLAC"),
-    LOSSLESS_FLAC("Lossless FLAC (16-bit)", "Searches Monochrome CD-quality 16-bit FLAC", "FLAC"),
-    OPUS("YouTube Opus", "High-efficiency low-latency Opus stream", "OPUS"),
-    AAC("YouTube AAC / M4A", "Universal AAC / HLS audio stream", "AAC")
+    HI_RES_FLAC("Hi-Res FLAC (24-bit)", "Lossless 24-bit / up to 192 kHz FLAC audio", "HI-RES FLAC"),
+    LOSSLESS_FLAC("Lossless FLAC (16-bit)", "CD-quality 16-bit / 44.1 kHz lossless FLAC", "FLAC"),
+    OPUS("Opus", "High-efficiency low-latency Opus audio", "OPUS"),
+    AAC("AAC / M4A", "Universal AAC / HLS audio stream", "AAC")
 }
 
 @Immutable

@@ -7,6 +7,8 @@ import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Arrangement
@@ -57,19 +59,21 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
 
-private const val TAG = "MonochromeVerify"
-private const val MONOCHROME_SITE_URL = "https://monochrome.st/"
-private val MONOCHROME_SESSION_ENDPOINTS = listOf(
+private const val TAG = "LosslessFlacVerify"
+private const val CHALLENGE_HOST_URL = "https://tauri.localhost/verify"
+private const val FALLBACK_SITE_URL = "https://monochrome.st/"
+private val FLAC_SESSION_ENDPOINTS = listOf(
     "https://apiv2.monochrome.st/session",
     "https://apiv2n2.monochrome.st/session"
 )
 
-// Exact host wrapper matching Monochrome's official Tauri desktop app (`playback-session.js::solveFramedChallenge`),
-// which embeds `https://monochrome.st/challenge` inside `https://tauri.localhost/` so the user can complete
-// Monochrome's official check directly in one step without hunting through the full web player.
+// Served via `shouldInterceptRequest` on a genuine `https://tauri.localhost/verify` HTTPS origin
+// (never opaque `loadDataWithBaseURL`) so the embedded challenge frame sees a real trusted
+// `ancestorOrigins[0] === "https://tauri.localhost"` and posts back `{ state: 'done', token }`.
 private const val CHALLENGE_HOST_HTML = """<!doctype html>
 <html>
 <head>
@@ -103,12 +107,12 @@ private const val CHALLENGE_HOST_HTML = """<!doctype html>
 </head>
 <body>
   <div class="card">
-    <h2>Monochrome FLAC Check</h2>
-    <p>Complete Monochrome's official verification below to unlock direct 16-bit &amp; 24-bit lossless FLAC streams.</p>
+    <h2>Lossless FLAC Verification</h2>
+    <p>Complete the quick verification below to unlock direct 16-bit &amp; 24-bit lossless FLAC audio streams.</p>
     <div class="frame-wrap">
-      <iframe id="cf" src="https://monochrome.st/challenge" title="Monochrome verification"></iframe>
+      <iframe id="cf" src="https://monochrome.st/challenge" title="FLAC verification"></iframe>
     </div>
-    <div id="msg">Loading Monochrome verification…</div>
+    <div id="msg">Preparing FLAC verification…</div>
   </div>
   <script>
     const msgEl = document.getElementById('msg');
@@ -117,18 +121,18 @@ private const val CHALLENGE_HOST_HTML = """<!doctype html>
       const d = e.data;
       if (!d || d.type !== 'monochrome-challenge') return;
       if (d.state === 'interactive') {
-        msgEl.textContent = 'Please complete the check above.';
+        msgEl.textContent = 'Please complete the verification check above.';
       } else if (d.state === 'idle') {
-        msgEl.textContent = 'Verifying session…';
+        msgEl.textContent = 'Finalizing lossless FLAC session…';
       } else if (d.state === 'done' && typeof d.token === 'string') {
-        msgEl.textContent = 'Verified! Creating FLAC playback session…';
+        msgEl.textContent = 'Verified! Unlocking lossless FLAC…';
         if (window.NekoMonochromeBridge) {
           window.NekoMonochromeBridge.onChallengeToken(d.token);
         }
       } else if (d.state === 'error') {
-        msgEl.textContent = 'Verification error — tap Reload or try Full Site.';
+        msgEl.textContent = 'Verification error — tap Reload or try Web Mode.';
         if (window.NekoMonochromeBridge) {
-          window.NekoMonochromeBridge.onChallengeError('challenge error');
+          window.NekoMonochromeBridge.onChallengeError('verification error');
         }
       }
     });
@@ -137,7 +141,7 @@ private const val CHALLENGE_HOST_HTML = """<!doctype html>
 </html>"""
 
 /**
- * Helper managing the user-verified Monochrome playback session file stored inside
+ * Helper managing the verified lossless FLAC playback session file stored inside
  * `filesDir/nekoplay_core/monochrome_session.json` (shared with Rust `nekoplay_core`).
  */
 object MonochromeSessionHelper {
@@ -222,15 +226,15 @@ object MonochromeSessionHelper {
     }
 
     /**
-     * Exchanges a user-completed Monochrome challenge token with `apiv2.monochrome.st/session`
-     * (failing over to `apiv2n2.monochrome.st/session`) and persists the verified playback session.
+     * Exchanges a user-completed verification token for a lossless FLAC playback session
+     * and persists it for Rust `nekoplay_core`.
      */
     suspend fun exchangeTokenForSession(context: Context, token: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             val payload = buildJsonObject { put("token", JsonPrimitive(token)) }.toString()
             val mediaType = "application/json; charset=utf-8".toMediaType()
-            var lastErr = "Could not reach Monochrome session server"
-            for (endpoint in MONOCHROME_SESSION_ENDPOINTS) {
+            var lastErr = "Could not reach lossless FLAC session server"
+            for (endpoint in FLAC_SESSION_ENDPOINTS) {
                 val res = runCatching {
                     val req = Request.Builder()
                         .url(endpoint)
@@ -248,30 +252,25 @@ object MonochromeSessionHelper {
                             throw IllegalStateException("HTTP ${resp.code}: ${body.take(120)}")
                         }
                         if (!saveSession(context, body)) {
-                            throw IllegalStateException("Invalid session response from $endpoint")
+                            throw IllegalStateException("Invalid session response")
                         }
                     }
                 }
                 if (res.isSuccess) {
+                    Log.i(TAG, "Lossless FLAC session verified and saved via $endpoint")
                     return@withContext Result.success(Unit)
                 }
                 lastErr = res.exceptionOrNull()?.message ?: lastErr
-                Log.w(TAG, "Monochrome session exchange failed on $endpoint: $lastErr")
+                Log.w(TAG, "FLAC session exchange failed on $endpoint: $lastErr")
             }
             Result.failure(IllegalStateException(lastErr))
         }
 }
 
 /**
- * Visible interactive WebView allowing the user to complete Monochrome's official playback
- * verification directly in UI:
- * - **Challenge Mode (Default):** Embeds Monochrome's official `https://monochrome.st/challenge`
- *   frame (identical to Monochrome's desktop app) so the user completes the check immediately
- *   without having to search/play a track on the full web site.
- * - **Full Site Mode (Fallback):** Loads `https://monochrome.st/` directly and reads
- *   `localStorage.getItem('playback-session')` once verified.
- *
- * Strictly user-driven — never automates or bypasses verification.
+ * Visible interactive WebView allowing the user to enable lossless 16-bit & 24-bit FLAC streaming.
+ * Uses a real `https://tauri.localhost/verify` origin via `shouldInterceptRequest` so the embedded
+ * verification widget delivers its callback token cleanly without opaque-origin blocks.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -287,7 +286,7 @@ fun MonochromeVerifyWebViewScreen(
     var fullSiteMode by remember { mutableStateOf(false) }
     var statusText by remember {
         mutableStateOf(
-            "Complete Monochrome's official verification below to unlock lossless 16-bit & 24-bit FLAC streaming."
+            "Complete the quick verification below to unlock lossless 16-bit & 24-bit FLAC streaming."
         )
     }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -296,17 +295,11 @@ fun MonochromeVerifyWebViewScreen(
         if (view == null) return
         loading = true
         if (useFullSite) {
-            statusText = "Play any track on monochrome.st below to trigger verification, then Nekoplay saves the FLAC session automatically."
-            view.loadUrl(MONOCHROME_SITE_URL)
+            statusText = "Play any track below to trigger FLAC verification; Nekoplay enables lossless streaming automatically."
+            view.loadUrl(FALLBACK_SITE_URL)
         } else {
-            statusText = "Complete Monochrome's official verification below to unlock lossless 16-bit & 24-bit FLAC streaming."
-            view.loadDataWithBaseURL(
-                "https://tauri.localhost/",
-                CHALLENGE_HOST_HTML,
-                "text/html",
-                "UTF-8",
-                null
-            )
+            statusText = "Complete the quick verification below to unlock lossless 16-bit & 24-bit FLAC streaming."
+            view.loadUrl(CHALLENGE_HOST_URL)
         }
     }
 
@@ -317,10 +310,10 @@ fun MonochromeVerifyWebViewScreen(
         ) { raw ->
             if (!verified && MonochromeSessionHelper.saveSession(context, raw)) {
                 verified = true
-                statusText = "Monochrome FLAC session verified!"
+                statusText = "Lossless FLAC session enabled!"
                 onVerified()
             } else if (manualTap && !verified) {
-                statusText = "No active Monochrome session yet — tap Play on a track on monochrome.st, or switch to Challenge mode."
+                statusText = "No active FLAC session yet — tap Play on any track, or switch back to Quick Check."
             }
         }
     }
@@ -343,7 +336,7 @@ fun MonochromeVerifyWebViewScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Verify Monochrome FLAC") },
+                title = { Text("Enable Lossless FLAC") },
                 navigationIcon = {
                     IconButton(onClick = onCancel) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
@@ -354,7 +347,7 @@ fun MonochromeVerifyWebViewScreen(
                         fullSiteMode = !fullSiteMode
                         loadCurrentMode(webViewRef, fullSiteMode)
                     }) {
-                        Text(if (fullSiteMode) "Quick Check" else "Full Site")
+                        Text(if (fullSiteMode) "Quick Check" else "Web Mode")
                     }
                     IconButton(onClick = { loadCurrentMode(webViewRef, fullSiteMode) }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Reload verification")
@@ -414,17 +407,17 @@ fun MonochromeVerifyWebViewScreen(
                                     fun onChallengeToken(token: String) {
                                         if (verified) return
                                         scope.launch {
-                                            statusText = "Exchanging verified token with Monochrome…"
+                                            statusText = "Unlocking lossless FLAC session…"
                                             MonochromeSessionHelper.exchangeTokenForSession(context, token)
                                                 .onSuccess {
                                                     if (!verified) {
                                                         verified = true
-                                                        statusText = "Monochrome FLAC session unlocked!"
+                                                        statusText = "Lossless FLAC enabled!"
                                                         onVerified()
                                                     }
                                                 }
                                                 .onFailure { err ->
-                                                    statusText = "Session exchange failed (${err.message ?: "retry"}) — tap Reload or Full Site."
+                                                    statusText = "Verification exchange failed (${err.message ?: "retry"}) — tap Reload or Web Mode."
                                                 }
                                         }
                                     }
@@ -432,7 +425,7 @@ fun MonochromeVerifyWebViewScreen(
                                     @JavascriptInterface
                                     fun onChallengeError(reason: String) {
                                         scope.launch {
-                                            statusText = "Verification could not complete ($reason) — tap Reload or switch to Full Site."
+                                            statusText = "Verification could not complete ($reason) — tap Reload or switch to Web Mode."
                                         }
                                     }
                                 },
@@ -441,6 +434,24 @@ fun MonochromeVerifyWebViewScreen(
 
                             webChromeClient = WebChromeClient()
                             webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    val url = request?.url
+                                    if (url != null && url.host.equals("tauri.localhost", ignoreCase = true)) {
+                                        return WebResourceResponse(
+                                            "text/html",
+                                            "UTF-8",
+                                            200,
+                                            "OK",
+                                            mapOf("Cache-Control" to "no-store"),
+                                            ByteArrayInputStream(CHALLENGE_HOST_HTML.toByteArray(Charsets.UTF_8))
+                                        )
+                                    }
+                                    return super.shouldInterceptRequest(view, request)
+                                }
+
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     loading = true
                                 }

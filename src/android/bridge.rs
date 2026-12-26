@@ -679,25 +679,94 @@ impl NekoplayCore {
             // so cold-start searches don't stampede or stall.
             let _ = api.visitor_data(false).await;
 
-            // Phase 1: primary results (lead + songs) with automatic retry on transient failure.
+            // Phase 1: primary results (lead + songs) with automatic retry, spelling correction,
+            // and anonymous fallback so normal search NEVER drops songs on typos or auth hiccups.
             let (mut lead, mut songs_page) = tokio::join!(
                 ytm::search_lead(&api, &q, auth),
                 ytm::search_songs_page(&api, &q, auth),
             );
-            if songs_page.is_err() {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                songs_page = ytm::search_songs_page(&api, &q, auth).await;
-            }
             if lead.is_err() {
-                lead = ytm::search_lead(&api, &q, auth).await;
+                lead = ytm::search_lead(&api, &q, false).await;
             }
+            if songs_page.is_err() || songs_page.as_ref().is_ok_and(|p| p.tracks.is_empty()) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let retry_auth = if auth { false } else { auth };
+                let retry = ytm::search_songs_page(&api, &q, retry_auth).await;
+                if retry.as_ref().is_ok_and(|p| !p.tracks.is_empty()) || songs_page.is_err() {
+                    songs_page = retry;
+                }
+            }
+
+            // If YouTube Music detected a spelling correction ("sunflowe by postmalone" -> "sunflower by post malone"),
+            // ALWAYS re-query with YouTube's corrected phrasing so typos never return wrong/irrelevant songs!
+            let spelling_corrected: Option<String> = lead
+                .as_ref()
+                .ok()
+                .and_then(|l| match &l.spelling {
+                    Some(ytm::Spelling::ShowingFor(s)) | Some(ytm::Spelling::DidYouMean(s)) => {
+                        let t = s.trim();
+                        if !t.is_empty() && !t.eq_ignore_ascii_case(&q) {
+                            Some(t.to_owned())
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                });
+
+            let stripped_by: Option<String> = if spelling_corrected.is_none() && q.to_ascii_lowercase().contains(" by ") {
+                let s = q
+                    .split_whitespace()
+                    .filter(|w| !w.eq_ignore_ascii_case("by"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if s.len() >= 3 && !s.eq_ignore_ascii_case(&q) { Some(s) } else { None }
+            } else {
+                None
+            };
+
+            let effective_q = if let Some(ref cq) = spelling_corrected {
+                let (corr_lead, corr_songs) = tokio::join!(
+                    ytm::search_lead(&api, cq, auth),
+                    ytm::search_songs_page(&api, cq, auth),
+                );
+                if let Ok(cp) = corr_songs {
+                    if !cp.tracks.is_empty() {
+                        songs_page = Ok(cp);
+                    }
+                }
+                if let Ok(cl) = corr_lead {
+                    if cl.top.is_some() {
+                        lead = Ok(cl);
+                    }
+                }
+                cq.clone()
+            } else if let Some(ref sq) = stripped_by {
+                let (corr_lead, corr_songs) = tokio::join!(
+                    ytm::search_lead(&api, sq, auth),
+                    ytm::search_songs_page(&api, sq, auth),
+                );
+                if let Ok(cp) = corr_songs {
+                    if !cp.tracks.is_empty() {
+                        songs_page = Ok(cp);
+                    }
+                }
+                if let Ok(cl) = corr_lead {
+                    if cl.top.is_some() {
+                        lead = Ok(cl);
+                    }
+                }
+                sq.clone()
+            } else {
+                q.clone()
+            };
 
             // Phase 2: secondary shelves (videos, albums, artists, playlists).
             let (videos_page, albums, artists, playlists) = tokio::join!(
-                ytm::search_videos_page(&api, &q, auth),
-                ytm::search_cards(&api, &q, Filter::Albums, auth),
-                ytm::search_cards(&api, &q, Filter::Artists, auth),
-                ytm::search_cards(&api, &q, Filter::Playlists, auth),
+                ytm::search_videos_page(&api, &effective_q, auth),
+                ytm::search_cards(&api, &effective_q, Filter::Albums, auth),
+                ytm::search_cards(&api, &effective_q, Filter::Artists, auth),
+                ytm::search_cards(&api, &effective_q, Filter::Playlists, auth),
             );
 
             if lead.is_err() && songs_page.is_err() && albums.is_err() && artists.is_err() && playlists.is_err() {
@@ -710,13 +779,44 @@ impl NekoplayCore {
             }
 
             let lead = lead.ok();
-            let (songs, songs_continuation) = match songs_page {
+            let (mut songs, songs_continuation): (Vec<TrackDto>, Option<String>) = match songs_page {
                 Ok(p) => (p.tracks.iter().map(|t| track_to_dto(t, None)).collect(), p.continuation),
                 Err(_) => (Vec::new(), None),
             };
+            // Ensure a song Top Result is never lost if filtered songs shelf came back empty.
+            if songs.is_empty() {
+                if let Some(Target::Song(t)) = lead.as_ref().and_then(|l| l.top.as_ref()).map(|c| &c.target) {
+                    songs.push(track_to_dto(t, None));
+                }
+            }
             let videos = match videos_page {
                 Ok(p) => p.tracks.iter().map(|t| track_to_dto(t, None)).collect(),
                 Err(_) => Vec::new(),
+            };
+
+            let albums_out: Vec<CardDto> = {
+                let direct: Vec<CardDto> = albums.unwrap_or_default().iter().map(card_to_dto).collect();
+                if direct.is_empty() {
+                    lead.as_ref().map(|l| l.albums.iter().map(card_to_dto).collect()).unwrap_or_default()
+                } else {
+                    direct
+                }
+            };
+            let artists_out: Vec<CardDto> = {
+                let direct: Vec<CardDto> = artists.unwrap_or_default().iter().map(card_to_dto).collect();
+                if direct.is_empty() {
+                    lead.as_ref().map(|l| l.artists.iter().map(card_to_dto).collect()).unwrap_or_default()
+                } else {
+                    direct
+                }
+            };
+            let playlists_out: Vec<CardDto> = {
+                let direct: Vec<CardDto> = playlists.unwrap_or_default().iter().map(card_to_dto).collect();
+                if direct.is_empty() {
+                    lead.as_ref().map(|l| l.playlists.iter().map(card_to_dto).collect()).unwrap_or_default()
+                } else {
+                    direct
+                }
             };
 
             Ok(SearchResultsDto {
@@ -724,9 +824,9 @@ impl NekoplayCore {
                 top_result: lead.and_then(|l| l.top).as_ref().map(card_to_dto),
                 songs,
                 videos,
-                albums: albums.unwrap_or_default().iter().map(card_to_dto).collect(),
-                artists: artists.unwrap_or_default().iter().map(card_to_dto).collect(),
-                playlists: playlists.unwrap_or_default().iter().map(card_to_dto).collect(),
+                albums: albums_out,
+                artists: artists_out,
+                playlists: playlists_out,
                 songs_continuation,
             })
         })

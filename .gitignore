@@ -25,4 +25,8 @@ android/app/src/main/jniLibs/
 *.jks
 *.keystore
 
+# Local-only AI agent handoff & blueprint (NEVER commit or push)
+agent.md
+AGENT.md
+
 

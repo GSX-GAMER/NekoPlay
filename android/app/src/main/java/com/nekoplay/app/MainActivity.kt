@@ -3,6 +3,7 @@ package com.nekoplay.app
 import android.Manifest
 import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
@@ -22,14 +23,18 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.core.animation.doOnEnd
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import com.nekoplay.app.party.ListeningPartyManager
+import com.nekoplay.app.party.PartyProtocol
 import com.nekoplay.app.player.PlaybackController
 import com.nekoplay.app.repository.NekoplayRepository
+import com.nekoplay.app.service.LyricsSurfaceCoordinator
 import com.nekoplay.app.settings.AppSettings
 import com.nekoplay.app.settings.SettingsDataStore
 import com.nekoplay.app.ui.components.AeriMotionMath
@@ -63,6 +68,14 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var settingsDataStore: SettingsDataStore
 
+    @Inject
+    lateinit var lyricsSurfaceCoordinator: LyricsSurfaceCoordinator
+
+    @Inject
+    lateinit var listeningPartyManager: ListeningPartyManager
+
+    private val pendingPartyCode = mutableStateOf<String?>(null)
+
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* Playback works even if notification permission is denied */ }
@@ -70,6 +83,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        handleIncomingPartyIntent(intent)
 
         // YouTube Music-style splash exit: emblem scales up & fades while backdrop dissolves smoothly
         splashScreen.setOnExitAnimationListener { provider ->
@@ -199,10 +213,29 @@ class MainActivity : ComponentActivity() {
                     NekoplayNavHost(
                         repository = repository,
                         playbackController = playbackController,
+                        lyricsSurfaceCoordinator = lyricsSurfaceCoordinator,
+                        listeningPartyManager = listeningPartyManager,
+                        settingsDataStore = settingsDataStore,
+                        pendingPartyCode = pendingPartyCode.value,
+                        onConsumePendingPartyCode = { pendingPartyCode.value = null },
                         showNekoCompanion = settings.showNekoCompanion
                     )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingPartyIntent(intent)
+    }
+
+    private fun handleIncomingPartyIntent(intent: Intent?) {
+        val raw = intent?.data?.toString() ?: return
+        val code = PartyProtocol.normalizeRoomCodeOrLink(raw)
+        if (code != null) {
+            pendingPartyCode.value = code
         }
     }
 

@@ -95,7 +95,7 @@ object PlaybackTransitionMath {
         val gotFlac = resolved.isFlac || resolved.sourceClient.startsWith("monochrome")
         return when {
             wantedFlac && !gotFlac ->
-                "FLAC unavailable on Monochrome — playing ${resolved.qualityLabel}"
+                "FLAC unavailable — playing ${resolved.qualityLabel}"
             requested == AudioFormatChoice.HI_RES_FLAC && gotFlac && (resolved.bitDepth ?: 16) < 24 ->
                 "24-bit unavailable — playing ${resolved.qualityLabel}"
             else ->
@@ -454,7 +454,7 @@ class PlaybackController @Inject constructor(
                     controller.playbackState != Player.STATE_IDLE
                 ) {
                     _state.update { it.copy(isSwitchingFormat = false) }
-                    showFormatNotice("FLAC not found on Monochrome — keeping ${currentStream.qualityLabel}")
+                    showFormatNotice("FLAC unavailable — keeping ${currentStream.qualityLabel}")
                     return@onSuccess
                 }
 
@@ -552,10 +552,10 @@ class PlaybackController @Inject constructor(
     fun playLiveFlacTestTrack() {
         val sampleFlac = Track(
             id = "arch:gmu-48of-1|GMu48\u2022f1.flac",
-            title = "Beethoven Pathétique & Clair de Lune (Live FLAC)",
-            artistLine = "Open Archive Studio Master",
-            artists = listOf(com.nekoplay.app.domain.ArtistLink("Open Archive Studio Master", null)),
-            albumName = "Open Lossless FLAC · Free FLAC",
+            title = "Beethoven Pathétique & Clair de Lune",
+            artistLine = "Studio Master",
+            artists = listOf(com.nekoplay.app.domain.ArtistLink("Studio Master", null)),
+            albumName = "Lossless Master · FLAC",
             albumId = null,
             durationSecs = 1155,
             thumbnailUrl = "https://archive.org/services/img/gmu-48of-1"

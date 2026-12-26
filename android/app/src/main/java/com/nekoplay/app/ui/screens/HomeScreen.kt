@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.ButtonDefaults
@@ -154,6 +155,8 @@ fun HomeScreen(
     onOpenAlbum: (String) -> Unit,
     onOpenPlaylist: (String) -> Unit,
     onOpenArtist: (String) -> Unit,
+    onOpenListeningParty: () -> Unit = {},
+    activePartyCount: Int = 0,
     viewModel: HomeViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -172,6 +175,21 @@ fun HomeScreen(
                 }
             },
             actions = {
+                IconButton(onClick = onOpenListeningParty) {
+                    Icon(
+                        Icons.Rounded.Groups,
+                        contentDescription = if (activePartyCount > 0) {
+                            "Listening Party ($activePartyCount members)"
+                        } else {
+                            "Listening Party"
+                        },
+                        tint = if (activePartyCount > 0) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
                 IconButton(onClick = onOpenSearch) {
                     Icon(Icons.Rounded.Search, contentDescription = "Search", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }

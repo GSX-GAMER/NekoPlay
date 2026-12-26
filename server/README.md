@@ -52,16 +52,17 @@ The client side is `src/jam.rs` (connection) and `src/ui/jam.rs` (sync). Here is
   - `create=1` makes you host. If the room has members, you get `taken`.
   - `create=0` joins. If the room doesn't exist, you get `not_found`. If you join an
     emptied room during its 5-minute grace period, you become host.
-  - A room holds at most 16 members, after that you get `full`.
+  - A room holds at most 8 members (including the host), after that you get `full`.
   - Names are trimmed and stripped of control characters, then cut to 32 chars.
     An empty name becomes "Guest".
 - **Keepalive**: send the literal text `ping` and the runtime answers `pong` without waking
   the object.
 - **Server to client** messages:
-  - `welcome` holds you, host, control, members, the stored state and tick, and the server time.
+  - `welcome` holds you, host, control, members, the stored state and tick, recent `chat` history (up to 40 messages), and the server time.
   - `members` goes out on every join, leave and host change.
   - `control` tells everyone whether guests may control playback.
   - `state` and `tick` are stamped with `ts` and go to everyone except the sender.
+  - `chat` relays validated party chat messages (`id`, `from`, `name`, `text`, `ts`) to everyone in the room.
   - `req` reaches the host only.
   - `pong`, `error`, and `ended` round out the set.
 - **Client to server**:
@@ -69,6 +70,7 @@ The client side is `src/jam.rs` (connection) and `src/ui/jam.rs` (sync). Here is
   - Only the host can send `state`, `tick`, `control {on}` and `end`. Anyone else gets `denied`.
   - `req {cmd}` is forwarded to the host. `add` and `next` are always allowed.
     `toggle`, `skip`, `prev`, `seek` and `jump` need guest control on.
+  - `chat {text}` broadcasts a trimmed, control-char-stripped chat message (max 280 chars) to all room members.
   - `bye` leaves the room.
 - **Errors** are `not_found`, `taken`, `full` and `bad`. These close the socket with
   4004, 4009, 4029 and 4000. `rate`, `denied`, and `bad` for a single bad frame keep the

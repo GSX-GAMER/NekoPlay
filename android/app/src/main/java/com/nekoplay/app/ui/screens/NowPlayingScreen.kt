@@ -19,6 +19,7 @@ import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -111,9 +113,15 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import com.nekoplay.app.auth.MonochromeSessionHelper
+import com.nekoplay.app.ui.components.BannerDoubleTapAction
+import com.nekoplay.app.ui.components.BannerGestureFeedback
+import com.nekoplay.app.ui.components.BannerGestureFeedbackOverlay
+import com.nekoplay.app.ui.components.PlayerBannerMath
+import kotlinx.coroutines.delay
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -132,6 +140,8 @@ import com.nekoplay.app.domain.ShelfContent
 import com.nekoplay.app.domain.SongCredit
 import com.nekoplay.app.domain.SongRatingState
 import com.nekoplay.app.domain.Track
+import com.nekoplay.app.party.ListeningPartyManager
+import com.nekoplay.app.party.PartyProtocol
 import com.nekoplay.app.player.PlaybackController
 import com.nekoplay.app.repository.NekoplayRepository
 import com.nekoplay.app.ui.components.AeriCoverFadeArtwork
@@ -183,8 +193,11 @@ data class RelatedUiState(
 @HiltViewModel
 class NowPlayingViewModel @Inject constructor(
     private val repository: NekoplayRepository,
-    val playbackController: PlaybackController
+    val playbackController: PlaybackController,
+    val listeningPartyManager: ListeningPartyManager
 ) : ViewModel() {
+
+    val partyState = listeningPartyManager.state
 
     private val _lyricsState = MutableStateFlow(LyricsUiState())
     val lyricsState: StateFlow<LyricsUiState> = _lyricsState.asStateFlow()
@@ -305,15 +318,18 @@ class NowPlayingViewModel @Inject constructor(
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun NowPlayingScreen(
+    initialPanel: NowPlayingPanel = NowPlayingPanel.PLAYER,
     onDismiss: () -> Unit,
     onOpenAlbum: (String) -> Unit,
     onOpenPlaylist: (String) -> Unit,
     onOpenArtist: (String) -> Unit,
     onOpenMonochromeVerify: () -> Unit = {},
+    onOpenListeningParty: () -> Unit = {},
     viewModel: NowPlayingViewModel = hiltViewModel()
 ) {
     val context = LocalContext.current
     val playback by viewModel.playbackController.state.collectAsState()
+    val partyState by viewModel.partyState.collectAsState()
     val lyricsState by viewModel.lyricsState.collectAsState()
     val relatedState by viewModel.relatedState.collectAsState()
     val ratings by viewModel.ratings.collectAsState()
@@ -322,7 +338,7 @@ fun NowPlayingScreen(
     val downloads by viewModel.downloads.collectAsState()
     val account by viewModel.account.collectAsState()
 
-    var activePanel by remember { mutableStateOf(NowPlayingPanel.PLAYER) }
+    var activePanel by remember(initialPanel) { mutableStateOf(initialPanel) }
     var draggingSlider by remember { mutableStateOf(false) }
     var sliderPosMs by remember { mutableFloatStateOf(0f) }
     var lyricsOffsetMs by remember(playback.currentTrack?.id) { mutableLongStateOf(0L) }
@@ -570,9 +586,26 @@ fun NowPlayingScreen(
                 when (panel) {
                     NowPlayingPanel.PLAYER -> {
                         val density = LocalDensity.current
+                        val configuration = LocalConfiguration.current
                         val scope = rememberCoroutineScope()
+                        val bannerSizeDp = remember(configuration.screenWidthDp, configuration.screenHeightDp) {
+                            PlayerBannerMath.computeBannerSizeDp(
+                                screenWidthDp = configuration.screenWidthDp.toFloat(),
+                                screenHeightDp = configuration.screenHeightDp.toFloat()
+                            ).dp
+                        }
                         val artDragX = remember { Animatable(0f) }
                         val artDragY = remember { Animatable(0f) }
+                        var bannerFeedback by remember { mutableStateOf<BannerGestureFeedback?>(null) }
+                        var feedbackSeq by remember { mutableLongStateOf(0L) }
+
+                        LaunchedEffect(bannerFeedback?.seq) {
+                            if (bannerFeedback != null) {
+                                delay(560L)
+                                bannerFeedback = null
+                            }
+                        }
+
                         // Subtle Aeri cover scale settle when paused (0.94x) vs playing (1.0x)
                         val artPlayScale by animateFloatAsState(
                             targetValue = if (playback.isPlaying) 1.0f else 0.94f,
@@ -586,13 +619,13 @@ fun NowPlayingScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.SpaceEvenly
                         ) {
-                            // Aeri `cover_fade.rs` 500ms layered artwork dissolve + swipe-to-skip / swipe-down-to-close
-                            AeriCoverFadeArtwork(
-                                url = track.thumbnailUrl,
-                                contentDescription = track.title,
-                                size = 284.dp,
-                                cornerRadius = 24.dp,
+                            // Modestly larger responsive banner with:
+                            // - Single tap: show song lyrics
+                            // - Double tap left / center / right: -5s / play-pause / +5s (no single-tap conflict)
+                            // - Swipe left/right: skip track; swipe down: collapse player
+                            Box(
                                 modifier = Modifier
+                                    .size(bannerSizeDp)
                                     .graphicsLayer {
                                         val s = if (motionEnabled) artPlayScale else 1f
                                         scaleX = s
@@ -600,6 +633,40 @@ fun NowPlayingScreen(
                                         translationX = artDragX.value
                                         translationY = artDragY.value
                                         rotationZ = (artDragX.value / 36f).coerceIn(-6f, 6f)
+                                    }
+                                    .pointerInput(track.id) {
+                                        detectTapGestures(
+                                            onTap = {
+                                                activePanel = NowPlayingPanel.LYRICS
+                                            },
+                                            onDoubleTap = { offset ->
+                                                val zone = PlayerBannerMath.classifyDoubleTapZone(
+                                                    tapX = offset.x,
+                                                    widthPx = size.width.toFloat()
+                                                )
+                                                val seq = ++feedbackSeq
+                                                when (PlayerBannerMath.actionForZone(zone)) {
+                                                    BannerDoubleTapAction.SEEK_BACK_5S -> {
+                                                        viewModel.playbackController.seekBack(PlayerBannerMath.DOUBLE_TAP_SEEK_MS)
+                                                        bannerFeedback = BannerGestureFeedback(zone, "-5s", seq = seq)
+                                                    }
+                                                    BannerDoubleTapAction.TOGGLE_PLAY_PAUSE -> {
+                                                        val willPlay = !viewModel.playbackController.state.value.isPlaying
+                                                        viewModel.playbackController.togglePlayPause()
+                                                        bannerFeedback = BannerGestureFeedback(
+                                                            zone = zone,
+                                                            label = if (willPlay) "Play" else "Pause",
+                                                            isPlayingAfterToggle = willPlay,
+                                                            seq = seq
+                                                        )
+                                                    }
+                                                    BannerDoubleTapAction.SEEK_FORWARD_5S -> {
+                                                        viewModel.playbackController.seekForward(PlayerBannerMath.DOUBLE_TAP_SEEK_MS)
+                                                        bannerFeedback = BannerGestureFeedback(zone, "+5s", seq = seq)
+                                                    }
+                                                }
+                                            }
+                                        )
                                     }
                                     .pointerInput(track.id) {
                                         var startMs = 0L
@@ -652,8 +719,17 @@ fun NowPlayingScreen(
                                         )
                                     }
                                     .shadow(22.dp, RoundedCornerShape(24.dp))
-                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(24.dp))
-                            )
+                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(24.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AeriCoverFadeArtwork(
+                                    url = track.thumbnailUrl,
+                                    contentDescription = track.title,
+                                    size = bannerSizeDp,
+                                    cornerRadius = 24.dp
+                                )
+                                BannerGestureFeedbackOverlay(feedback = bannerFeedback)
+                            }
 
                             // Song Info + Like / Dislike / Download
                             Row(
@@ -820,6 +896,20 @@ fun NowPlayingScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                item {
+                                    val partyLabel = if (partyState.isInParty) {
+                                        "Party ${partyState.members.size}/${PartyProtocol.MAX_PARTICIPANTS}"
+                                    } else {
+                                        "Party"
+                                    }
+                                    NowPlayingToolPill(
+                                        icon = Icons.Rounded.Groups,
+                                        label = partyLabel,
+                                        tint = if (partyState.isInParty) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        active = partyState.isInParty,
+                                        onClick = onOpenListeningParty
+                                    )
+                                }
                                 item {
                                     NowPlayingToolPill(
                                         icon = Icons.Rounded.Shuffle,
@@ -1166,7 +1256,7 @@ fun NowPlayingScreen(
                         ) {
                             Text("Active Stream", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(
-                                text = "${s.qualityLabel.uppercase()} (${s.sourceClient})",
+                                text = s.qualityLabel.uppercase(),
                                 style = NekoMonoStyle,
                                 color = MaterialTheme.colorScheme.tertiary
                             )
@@ -1260,12 +1350,12 @@ fun NowPlayingScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    "Monochrome FLAC Verification",
+                                    "Enable Lossless FLAC",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onTertiaryContainer
                                 )
                                 Text(
-                                    "Verify once on monochrome.st to enable live 16/24-bit FLAC streams.",
+                                    "Complete a quick 1-step check to stream native 16/24-bit FLAC.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
                                 )
@@ -1278,14 +1368,14 @@ fun NowPlayingScreen(
                                 shape = CircleShape,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
-                                Text("Verify", style = MaterialTheme.typography.labelMedium)
+                                Text("Enable", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
                 }
 
                 Text(
-                    text = "If a track is unavailable in FLAC on Monochrome, Nekoplay automatically continues playing from the available stream while letting you switch formats freely.",
+                    text = "If a track is unavailable in FLAC, Nekoplay automatically continues playing in Opus or AAC while letting you switch formats freely.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1441,7 +1531,8 @@ private fun LyricsPanelContent(
             }
         }
 
-        // Translucent Rounded Lyrics Card with full Aeri `karaoke.rs` physics
+        // Translucent Rounded Lyrics Card with full Aeri `karaoke.rs` physics.
+        // Double-tapping anywhere on the lyrics card returns to the music banner and artwork.
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.62f),
@@ -1450,6 +1541,9 @@ private fun LyricsPanelContent(
                 .weight(1f)
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 6.dp)
+                .pointerInput(onBackToPlayer) {
+                    detectTapGestures(onDoubleTap = { onBackToPlayer() })
+                }
         ) {
             when {
                 lyricsState.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1561,9 +1655,11 @@ private fun LyricsPanelContent(
                                         style = MaterialTheme.typography.headlineMedium,
                                         enabled = source.isSynced && line.startMs >= 0,
                                         onClick = { onSeek(line.startMs.toLong()) },
+                                        onDoubleTap = onBackToPlayer,
                                         modifier = lineModifier
                                     )
                                 } else {
+                                    val canSeekLine = source.isSynced && line.startMs >= 0
                                     Text(
                                         text = line.text,
                                         style = if (isActive) {
@@ -1576,10 +1672,16 @@ private fun LyricsPanelContent(
                                             source.isSynced && activeLineIndex >= 0 && idx < activeLineIndex -> pastColor
                                             else -> futureColor
                                         },
-                                        modifier = lineModifier
-                                            .clickable(enabled = source.isSynced && line.startMs >= 0) {
-                                                onSeek(line.startMs.toLong())
-                                            }
+                                        modifier = lineModifier.pointerInput(canSeekLine, line.startMs, onBackToPlayer) {
+                                            detectTapGestures(
+                                                onTap = {
+                                                    if (canSeekLine) {
+                                                        onSeek(line.startMs.toLong())
+                                                    }
+                                                },
+                                                onDoubleTap = { onBackToPlayer() }
+                                            )
+                                        }
                                     )
                                 }
 
