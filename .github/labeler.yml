@@ -1,13 +1,16 @@
 # Area labels the PR labeler adds from the files a pull request touches.
 # Shared files support several areas, so they don't trigger a label by themselves.
 # The coverage check reads the hub paths below.
+# hub: src/android/mod.rs
 # hub: src/backend.rs
 # hub: src/i18n.rs
 # hub: src/innertube.rs
+# hub: src/lib.rs
 # hub: src/locale.rs
 # hub: src/main.rs
 # hub: src/model.rs
 # hub: src/proxy.rs
+# hub: src/types.rs
 # hub: src/ui/actions.rs
 # hub: src/ui/dialogs.rs
 # hub: src/ui/mod.rs
@@ -30,6 +33,7 @@
           - "src/{airplay,audio,hls,media}/**"
           - src/sing/**
           - "src/{awake,chromecast,destination,heatmap,hook,jsc,lookups,m4a,node,opus,quality,sources,sponsorblock,stream,tv,video,webmusic,ytdlp}.rs"
+          - src/android/playback.rs
           - "src/testdata/{flac-16-44.oga,opus-chirp.webm,opus.webm,ramp-16-44.flac,ramp-24-48.m4a,ramp-24-96.flac,ramp-24-96-dash.mp4,vorbis.ogg,vorbis.webm}"
           - "src/ui/{ab_loop,hook_preview,playback,queue,resume,seek_wheel,shuffle,sing,song_sound,volume_wheel}.rs"
           - assets/ejs/**
@@ -39,6 +43,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/{appicon,art,backdrop,bidi,canvas,covers,dock_icon,fullscreen,hotkeys,images,macos,occluded,preset,raster,renderer,rtss,shader,theme,themes_site,tray,trim}.rs"
+          - src/android/monochrome.rs
           - "src/ui/{arrive,autoscroll,bar_swipe,colorpick,comments,cover_fade,dev,hotkeys,mini,nowplaying,pace,palette,pointer_hide,row_drag,settings_file,shell,theme_store,theme_updates,titlebar,vector,wheel}.rs"
           - src/ui/mini/**
           - assets/themes/**
@@ -62,6 +67,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/{deeplink,discord,elsewhere,jam,lastfm,link,listenbrainz,login,notify,open,remote,vault}.rs"
+          - "src/android/{auth,bridge,external}.rs"
           - src/scrobble_*.rs
           - src/recognize/**
           - "src/ui/{account,integrations,jam,presence,recognize}.rs"
@@ -70,6 +76,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/{autostart,update}.rs"
+          - src/bin/uniffi_bindgen.rs
           - src/ui/notes.rs
           - "{installer/**,linux/**,macos/**,flake.nix,.github/workflows/release.yml}"
 
