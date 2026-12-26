@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Cat-ear headphones silhouette + play triangle emblem for Nekoplay -->
+    <path
+        android:fillColor="#FF5A67"
+        android:pathData="M31,42 L37,25 L49,36 C52,35 56,35 59,36 L71,25 L77,42 C80,47 81,53 81,59 C81,74 69,84 54,84 C39,84 27,74 27,59 C27,53 28,47 31,42 Z" />
+    <path
+        android:fillColor="#16121C"
+        android:pathData="M46,49 L68,60 L46,71 Z" />
+</vector>
