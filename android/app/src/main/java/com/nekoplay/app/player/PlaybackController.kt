@@ -539,9 +539,28 @@ class PlaybackController @Inject constructor(
         when {
             stream.isDash -> itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
             stream.isHls -> itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            stream.isFlac -> itemBuilder.setMimeType(MimeTypes.AUDIO_FLAC)
+            stream.isFlac && stream.mimeType.contains("flac", ignoreCase = true) ->
+                itemBuilder.setMimeType(MimeTypes.AUDIO_FLAC)
         }
         return itemBuilder.build()
+    }
+
+    /**
+     * Immediately loads and plays a live, zero-auth verified `audio/flac` track from Open Archive
+     * so users can test bit-perfect native FLAC decoding inside NekoPlay in one tap.
+     */
+    fun playLiveFlacTestTrack() {
+        val sampleFlac = Track(
+            id = "arch:gmu-48of-1|GMu48\u2022f1.flac",
+            title = "Beethoven Pathétique & Clair de Lune (Live FLAC)",
+            artistLine = "Open Archive Studio Master",
+            artists = listOf(com.nekoplay.app.domain.ArtistLink("Open Archive Studio Master", null)),
+            albumName = "Open Lossless FLAC · Free FLAC",
+            albumId = null,
+            durationSecs = 1155,
+            thumbnailUrl = "https://archive.org/services/img/gmu-48of-1"
+        )
+        playTrack(sampleFlac, listOf(sampleFlac), 0)
     }
 
     fun playTrack(track: Track, queue: List<Track> = listOf(track), startIndex: Int = 0) {
@@ -666,10 +685,15 @@ class PlaybackController @Inject constructor(
             }
 
             val settings = settingsDataStore.settingsFlow.first()
+            // Tracks explicitly selected from the FLAC tab (`mono:` / `arch:`) ALWAYS try lossless FLAC first,
+            // even when global "Prefer Lossless FLAC" is toggled off in Settings!
+            val effectivePreferFlac = settings.preferFlac ||
+                track.id.startsWith("mono:") ||
+                track.id.startsWith("arch:")
             val resolved = repository.resolveStream(
                 track = track,
                 preferOpus = settings.preferOpus,
-                preferFlac = settings.preferFlac,
+                preferFlac = effectivePreferFlac,
                 hiResFlac = settings.hiResFlac,
                 monochromeInstanceUrl = settings.monochromeInstanceUrl,
                 fallbackTier = fallbackTier,
@@ -716,7 +740,7 @@ class PlaybackController @Inject constructor(
                 controller.play()
 
                 if (fallbackTier == 0) {
-                    if (!track.id.startsWith("mono:")) {
+                    if (!track.id.startsWith("mono:") && !track.id.startsWith("arch:")) {
                         launch { repository.reportPlay(track.id) }
                         if (settings.sponsorBlockEnabled) {
                             launch {

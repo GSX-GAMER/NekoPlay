@@ -957,6 +957,49 @@ impl NekoplayCore {
             let http = proxy::http();
 
             // Direct Monochrome track selected from Search -> FLAC tab (`mono:<id>`)
+            // Direct zero-auth Open Archive Lossless FLAC track (`arch:<identifier>|<filename>`)
+            if let Some(arch_id) = video_id.strip_prefix("arch:") {
+                if prefer_flac && fallback_tier == 0 {
+                    if let Some(stream) = monochrome::resolve_archive_flac_id(
+                        &http,
+                        arch_id,
+                        &video_id,
+                        duration_secs,
+                    )
+                    .await
+                    {
+                        return Ok(stream);
+                    }
+                }
+                let q = format!("{} {}", monochrome::clean_youtube_title(&title), artist).trim().to_owned();
+                let auth = api.account().is_some();
+                if let Ok(page) = ytm::search_songs_page(&api, &q, auth).await {
+                    if let Some(first_yt) = page.tracks.first() {
+                        return playback::resolve_audio_stream(
+                            &api,
+                            &solver,
+                            &first_yt.id,
+                            prefer_opus,
+                            fallback_tier.saturating_sub(1),
+                        )
+                        .await;
+                    }
+                }
+                if let Some(stream) = monochrome::resolve_archive_flac_id(
+                    &http,
+                    arch_id,
+                    &video_id,
+                    duration_secs,
+                )
+                .await
+                {
+                    return Ok(stream);
+                }
+                return Err(NekoplayError::PlaybackError {
+                    detail: format!("Could not resolve Open FLAC stream for {title}"),
+                });
+            }
+
             // Respects `prefer_flac` so the user can freely switch a Monochrome track to Opus/AAC mid-song!
             if let Some(mono_id) = video_id.strip_prefix("mono:") {
                 if prefer_flac && fallback_tier == 0 {
@@ -968,6 +1011,18 @@ impl NekoplayCore {
                         hi_res_flac,
                         monochrome_instance_url.as_deref(),
                         &data_dir,
+                    )
+                    .await
+                    {
+                        return Ok(stream);
+                    }
+                    // Zero-auth real FLAC fallback before dropping to lossy YouTube Music
+                    if let Some(stream) = monochrome::resolve_archive_flac_for_song(
+                        &http,
+                        &video_id,
+                        &title,
+                        &artist,
+                        duration_secs,
                     )
                     .await
                     {
@@ -1010,7 +1065,7 @@ impl NekoplayCore {
                 });
             }
 
-            // Standard YouTube Music track with Monochrome secondary FLAC enabled (Tier 0 fast try)
+            // Standard YouTube Music track with Lossless FLAC enabled (Tier 0 fast try: Monochrome -> Open Archive FLAC)
             if prefer_flac && fallback_tier == 0 && !title.trim().is_empty() {
                 if let Some(stream) = monochrome::resolve_flac_for_song(
                     &http,
@@ -1021,6 +1076,17 @@ impl NekoplayCore {
                     hi_res_flac,
                     monochrome_instance_url.as_deref(),
                     &data_dir,
+                )
+                .await
+                {
+                    return Ok(stream);
+                }
+                if let Some(stream) = monochrome::resolve_archive_flac_for_song(
+                    &http,
+                    &video_id,
+                    &title,
+                    &artist,
+                    duration_secs,
                 )
                 .await
                 {

@@ -68,6 +68,7 @@ import com.nekoplay.app.domain.EqPreset
 import com.nekoplay.app.domain.MonochromeStatus
 import com.nekoplay.app.domain.NekoThemePreset
 import com.nekoplay.app.domain.RefreshRateMode
+import com.nekoplay.app.player.PlaybackController
 import com.nekoplay.app.repository.NekoplayRepository
 import com.nekoplay.app.service.OriginIslandHelper
 import com.nekoplay.app.settings.AppSettings
@@ -90,6 +91,7 @@ import kotlin.math.roundToInt
 class SettingsViewModel @Inject constructor(
     private val settingsDataStore: SettingsDataStore,
     private val repository: NekoplayRepository,
+    val playbackController: PlaybackController,
     val discordManager: DiscordPresenceManager
 ) : ViewModel() {
 
@@ -477,6 +479,13 @@ fun SettingsScreen(
                                 Text("Clear")
                             }
                         }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.playbackController.playLiveFlacTestTrack() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Play Live FLAC Audio Test (16-bit / 44.1 kHz)")
                     }
                     Spacer(Modifier.height(8.dp))
                     ToggleRow(

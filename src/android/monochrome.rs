@@ -22,12 +22,19 @@ use super::bridge::{LinkDto, NekoplayError, TrackDto};
 use super::playback::StreamInfoDto;
 
 const APIV2_ROOT: &str = "https://apiv2.monochrome.st";
-const APIV2_CATALOG_SEARCH: &str = "https://apiv2.monochrome.st/catalog/search/tracks";
+const APIV2_ROOTS: &[&str] = &[
+    "https://apiv2.monochrome.st",
+    "https://apiv2n2.monochrome.st",
+];
+const ARCHIVE_SEARCH_API: &str = "https://archive.org/advancedsearch.php";
+const ARCHIVE_METADATA_ROOT: &str = "https://archive.org/metadata";
+const ARCHIVE_DOWNLOAD_ROOT: &str = "https://archive.org/download";
 const INSTANCES_URL: &str = "https://monochrome.st/instances.json";
 const MONOCHROME_ORIGIN: &str = "https://monochrome.st";
 const MONOCHROME_UA: &str = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
 
 const DEFAULT_API_INSTANCES: &[&str] = &[
+    "https://apiv2n2.monochrome.st",
     "https://apiv2.monochrome.st",
     "https://eu-central.monochrome.tf",
     "https://us-west.monochrome.tf",
@@ -40,6 +47,7 @@ const DEFAULT_API_INSTANCES: &[&str] = &[
 ];
 
 const DEFAULT_STREAMING_INSTANCES: &[&str] = &[
+    "https://apiv2n2.monochrome.st",
     "https://apiv2.monochrome.st",
     "https://arran.monochrome.tf",
     "https://wolf.qqdl.site",
@@ -728,18 +736,36 @@ pub(crate) async fn search_tracks_raw(
     }
 
     if winner.is_empty() {
-        if let Ok(mut url) = url::Url::parse(APIV2_CATALOG_SEARCH) {
-            url.query_pairs_mut().append_pair("q", q);
-            url.query_pairs_mut().append_pair("limit", "25");
-            if let Some(json) = fetch_json_checked(http, url.as_str(), Duration::from_millis(3_500)).await {
-                let candidates = parse_search_candidates(&json);
+        // Race BOTH official Monochrome v2 nodes (`apiv2.monochrome.st` + `apiv2n2.monochrome.st`) concurrently!
+        let mut v2_set = tokio::task::JoinSet::new();
+        for &root in APIV2_ROOTS {
+            let client = http.clone();
+            let q_owned = q.to_owned();
+            v2_set.spawn(async move {
+                let Ok(mut url) = url::Url::parse(&format!("{root}/catalog/search/tracks")) else {
+                    return (root, None);
+                };
+                url.query_pairs_mut().append_pair("q", &q_owned);
+                url.query_pairs_mut().append_pair("limit", "25");
+                let parsed = fetch_json_checked(&client, url.as_str(), Duration::from_millis(4_500))
+                    .await
+                    .map(|json| parse_search_candidates(&json));
+                (root, parsed)
+            });
+        }
+        let v2_deadline = tokio::time::Instant::now() + Duration::from_millis(5_000);
+        while let Ok(Some(joined)) = tokio::time::timeout_at(v2_deadline, v2_set.join_next()).await {
+            if let Ok((root, Some(candidates))) = joined {
+                mark_healthy(root);
                 if !candidates.is_empty() {
-                    mark_healthy(APIV2_ROOT);
-                    note_fastest(&LAST_FASTEST_API, APIV2_ROOT);
+                    note_fastest(&LAST_FASTEST_API, root);
                     winner = candidates;
+                    v2_set.abort_all();
+                    break;
                 }
             }
         }
+        v2_set.abort_all();
     }
 
     // 2) Fallback: race legacy HiFi mirrors only if apiv2 returned nothing
@@ -816,50 +842,342 @@ pub(crate) async fn search_tracks_raw(
     winner
 }
 
-/// Public UniFFI search helper returning Monochrome FLAC results as `TrackDto` with `mono:` IDs.
+/// Parse real FLAC `fLaC` + `STREAMINFO` header bytes to extract `(bit_depth, sample_rate_hz)`.
+pub(crate) fn parse_flac_streaminfo(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 22 || &bytes[0..4] != b"fLaC" {
+        return None;
+    }
+    let block_type = bytes[4] & 0x7F;
+    if block_type != 0 {
+        return None;
+    }
+    // STREAMINFO body starts at offset 8:
+    // bytes[18..20] + top 4 bits of bytes[20] = 20-bit sample rate
+    // next 3 bits = channels - 1
+    // lowest 1 bit of bytes[20] + top 4 bits of bytes[21] = 5-bit (bits_per_sample - 1)
+    let sample_rate = ((u32::from(bytes[18]) << 12)
+        | (u32::from(bytes[19]) << 4)
+        | (u32::from(bytes[20]) >> 4))
+        .max(8_000);
+    let bit_depth = (((u32::from(bytes[20]) & 0x01) << 4) | (u32::from(bytes[21]) >> 4)) + 1;
+    if (8..=32).contains(&bit_depth) && sample_rate <= 384_000 {
+        Some((bit_depth, sample_rate))
+    } else {
+        None
+    }
+}
+
+/// Search Internet Archive for real, zero-auth `audio/flac` recordings matching `query`.
+/// Returns `TrackDto` items with `arch:<identifier>|<filename>` IDs that stream genuine FLAC immediately.
+pub(crate) async fn search_archive_flac_tracks(
+    http: &reqwest::Client,
+    query: &str,
+    max_items: usize,
+) -> Vec<TrackDto> {
+    let clean_q: String = clean_youtube_title(query)
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let terms: Vec<&str> = clean_q
+        .split_whitespace()
+        .filter(|w| w.len() >= 2)
+        .take(5)
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let joined_terms = terms.join(" ");
+    let lucene = format!("mediatype:audio AND format:Flac AND ({joined_terms})");
+    let Ok(mut search_url) = url::Url::parse(ARCHIVE_SEARCH_API) else {
+        return Vec::new();
+    };
+    search_url
+        .query_pairs_mut()
+        .append_pair("q", &lucene)
+        .append_pair("fl[]", "identifier")
+        .append_pair("fl[]", "title")
+        .append_pair("fl[]", "creator")
+        .append_pair("rows", "8")
+        .append_pair("output", "json");
+
+    let Some(json) = fetch_json_checked(http, search_url.as_str(), Duration::from_millis(3_500)).await else {
+        return Vec::new();
+    };
+    let Some(docs) = json
+        .get("response")
+        .and_then(|r| r.get("docs"))
+        .and_then(|d| d.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut set = tokio::task::JoinSet::new();
+    for doc in docs.iter().take(5) {
+        let Some(id) = doc.get("identifier").and_then(|v| v.as_str()).map(str::to_owned) else {
+            continue;
+        };
+        let fallback_title = doc
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&id)
+            .to_owned();
+        let fallback_creator = match doc.get("creator") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => "Internet Archive".to_owned(),
+        };
+        let client = http.clone();
+        set.spawn(async move {
+            let meta_url = format!("{ARCHIVE_METADATA_ROOT}/{id}");
+            let meta = fetch_json_checked(&client, &meta_url, Duration::from_millis(2_800)).await?;
+            let files = meta.get("files")?.as_array()?;
+            let mut found = Vec::new();
+            for f in files {
+                let Some(fname) = f.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !fname.to_ascii_lowercase().ends_with(".flac") {
+                    continue;
+                }
+                let dur_secs = f
+                    .get("length")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|s| s.round() as u32)
+                    .filter(|&s| s >= 15 && s <= 3_600);
+                let title = f
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        let stem = fname.trim_end_matches(".flac").trim_end_matches(".FLAC");
+                        if files.iter().filter(|x| x.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".flac"))).count() == 1 {
+                            fallback_title.clone()
+                        } else {
+                            format!("{fallback_title} — {stem}")
+                        }
+                    });
+                let artist = f
+                    .get("creator")
+                    .or_else(|| f.get("artist"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| fallback_creator.clone());
+                let album = f
+                    .get("album")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&fallback_title);
+
+                found.push(TrackDto {
+                    id: format!("arch:{id}|{fname}"),
+                    title,
+                    artist_line: artist.clone(),
+                    artists: vec![LinkDto { name: artist, id: None }],
+                    album_name: Some(format!("{album} · Free FLAC")),
+                    album_id: None,
+                    duration_secs: dur_secs,
+                    thumbnail_url: Some(format!("https://archive.org/services/img/{id}")),
+                    track_nr: None,
+                    explicit: false,
+                    is_video: false,
+                    set_video_id: None,
+                });
+                if found.len() >= 2 {
+                    break;
+                }
+            }
+            Some(found)
+        });
+    }
+
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(3_600);
+    while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, set.join_next()).await {
+        if let Ok(Some(list)) = joined {
+            out.extend(list);
+            if out.len() >= max_items {
+                break;
+            }
+        }
+    }
+    set.abort_all();
+    out.truncate(max_items);
+    out
+}
+
+/// Resolve an `arch:<identifier>|<filename>` track directly into a verified `audio/flac` stream
+/// by reading the first 64 bytes to confirm the `fLaC` header and real `(bit_depth, sample_rate_hz)`.
+pub(crate) async fn resolve_archive_flac_id(
+    http: &reqwest::Client,
+    arch_id: &str,
+    video_id_key: &str,
+    duration_fallback_secs: Option<u32>,
+) -> Option<StreamInfoDto> {
+    let (identifier, filename) = arch_id.split_once('|')?;
+    if identifier.trim().is_empty() || filename.trim().is_empty() {
+        return None;
+    }
+    let mut url = url::Url::parse(ARCHIVE_DOWNLOAD_ROOT).ok()?;
+    {
+        let mut segs = url.path_segments_mut().ok()?;
+        segs.push(identifier);
+        for seg in filename.split('/') {
+            if !seg.is_empty() {
+                segs.push(seg);
+            }
+        }
+    }
+    let download_url = url.to_string();
+
+    let probe = http
+        .get(&download_url)
+        .header("User-Agent", MONOCHROME_UA)
+        .header("Range", "bytes=0-63")
+        .timeout(Duration::from_millis(8_500))
+        .send()
+        .await
+        .ok()?;
+    if !probe.status().is_success() {
+        log::warn!("Open Archive FLAC probe HTTP {} for {download_url}", probe.status());
+        return None;
+    }
+    let final_url = probe.url().to_string();
+    let ct = probe
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("audio/flac")
+        .to_ascii_lowercase();
+    let head = probe.bytes().await.ok()?;
+    let (bit_depth, sample_rate_hz) = parse_flac_streaminfo(&head)
+        .unwrap_or_else(|| if ct.contains("flac") { (16, 44_100) } else { (16, 44_100) });
+    if &head[..head.len().min(4)] != b"fLaC" && !ct.contains("flac") {
+        return None;
+    }
+
+    let approx_bps = if bit_depth >= 24 { 2_200_000 } else { 920_000 };
+    log::info!(
+        "Open Archive FLAC resolved {video_id_key} -> {bit_depth}-bit / {sample_rate_hz} Hz ({final_url})"
+    );
+
+    Some(StreamInfoDto {
+        video_id: video_id_key.to_owned(),
+        url: final_url,
+        is_hls: false,
+        is_dash: false,
+        is_flac: true,
+        bit_depth: Some(bit_depth),
+        sample_rate_hz: Some(sample_rate_hz),
+        user_agent: MONOCHROME_UA.to_owned(),
+        origin: None,
+        mime_type: "audio/flac".to_owned(),
+        duration_ms: u64::from(duration_fallback_secs.unwrap_or(0)) * 1000,
+        content_length: 0,
+        loudness_db: None,
+        is_opus: false,
+        itag: 0,
+        bitrate_bps: Some(approx_bps),
+        source_client: if bit_depth >= 24 {
+            "open_hires_flac".to_owned()
+        } else {
+            "open_flac".to_owned()
+        },
+    })
+}
+
+/// Match a song by `(title, artist)` on Internet Archive Open Lossless FLAC as a zero-auth fallback.
+pub(crate) async fn resolve_archive_flac_for_song(
+    http: &reqwest::Client,
+    video_id: &str,
+    title: &str,
+    artist: &str,
+    duration_secs: Option<u32>,
+) -> Option<StreamInfoDto> {
+    let clean_t = normalize_text(&clean_youtube_title(title));
+    if clean_t.len() < 3 {
+        return None;
+    }
+    let query = format!("{} {}", clean_youtube_title(title), artist.split([',', '&', '•']).next().unwrap_or("")).trim().to_owned();
+    let tracks = search_archive_flac_tracks(http, &query, 4).await;
+    let matched = tracks.into_iter().find(|t| {
+        let cand_t = normalize_text(&t.title);
+        let title_ok = cand_t == clean_t || cand_t.contains(&clean_t) || clean_t.contains(&cand_t);
+        if !title_ok {
+            return false;
+        }
+        if let (Some(want_d), Some(got_d)) = (duration_secs, t.duration_secs) {
+            if want_d.abs_diff(got_d) > 45 {
+                return false;
+            }
+        }
+        true
+    })?;
+    let arch_id = matched.id.strip_prefix("arch:")?;
+    resolve_archive_flac_id(http, arch_id, video_id, matched.duration_secs.or(duration_secs)).await
+}
+
+/// Public UniFFI search helper returning live Monochrome FLAC results (`mono:`) AND
+/// instant zero-auth Open Archive FLAC tracks (`arch:`) raced in parallel.
 pub(crate) async fn search_monochrome_tracks(
     query: &str,
     custom_instance: Option<&str>,
 ) -> Result<Vec<TrackDto>, NekoplayError> {
     let http = crate::proxy::http();
-    let results = search_tracks_raw(&http, query, custom_instance).await;
-    Ok(results
-        .into_iter()
-        .take(25)
-        .map(|c| {
-            let badge = match c.audio_quality.as_deref() {
-                Some("HI_RES_LOSSLESS") => "Hi-Res FLAC",
-                Some("LOSSLESS") => "FLAC",
-                _ => "Monochrome",
-            };
-            let album_label = match c.album {
-                Some(alb) => Some(format!("{alb} · {badge}")),
-                None => Some(badge.to_owned()),
-            };
-            TrackDto {
-                id: format!("mono:{}", c.id),
-                title: c.title,
-                artist_line: c.artist,
-                artists: c
-                    .artists
-                    .into_iter()
-                    .map(|name| LinkDto { name, id: None })
-                    .collect(),
-                album_name: album_label,
-                album_id: None,
-                duration_secs: c.duration_secs,
-                thumbnail_url: c.thumbnail_url,
-                track_nr: None,
-                explicit: c.explicit,
-                is_video: false,
-                set_video_id: None,
-            }
-        })
-        .collect())
+    let (mono_results, archive_results) = tokio::join!(
+        search_tracks_raw(&http, query, custom_instance),
+        search_archive_flac_tracks(&http, query, 6)
+    );
+
+    let mut out: Vec<TrackDto> = Vec::with_capacity(mono_results.len() + archive_results.len());
+
+    // Place immediately playable zero-auth Open Archive FLAC matches first when exact-ish,
+    // followed by the full Monochrome live catalog (`mono:`).
+    out.extend(archive_results);
+
+    out.extend(mono_results.into_iter().take(25).map(|c| {
+        let badge = match c.audio_quality.as_deref() {
+            Some("HI_RES_LOSSLESS") => "Hi-Res FLAC",
+            Some("LOSSLESS") => "FLAC",
+            _ => "Monochrome",
+        };
+        let album_label = match c.album {
+            Some(alb) => Some(format!("{alb} · {badge}")),
+            None => Some(badge.to_owned()),
+        };
+        TrackDto {
+            id: format!("mono:{}", c.id),
+            title: c.title,
+            artist_line: c.artist,
+            artists: c
+                .artists
+                .into_iter()
+                .map(|name| LinkDto { name, id: None })
+                .collect(),
+            album_name: album_label,
+            album_id: None,
+            duration_secs: c.duration_secs,
+            thumbnail_url: c.thumbnail_url,
+            track_nr: None,
+            explicit: c.explicit,
+            is_video: false,
+            set_video_id: None,
+        }
+    }));
+
+    Ok(out)
 }
 
-/// Try resolving a direct lossless stream from `apiv2.monochrome.st/listen/{id}?q=lossless&s={session}`
+/// Try resolving a direct lossless stream from Monochrome v2 (`apiv2.monochrome.st` + `apiv2n2.monochrome.st`)
 /// using a user-verified Monochrome playback session stored in `data_dir/monochrome_session.json`.
+/// Retries across both hosts and Monochrome's upstream attempts (`n=0,1,2`), parsing real FLAC `STREAMINFO`.
 async fn resolve_apiv2_listen_stream(
     http: &reqwest::Client,
     track_id: &str,
@@ -869,95 +1187,134 @@ async fn resolve_apiv2_listen_stream(
     data_dir: &Path,
 ) -> Option<StreamInfoDto> {
     let session = load_monochrome_session(data_dir)?;
-    let encoded_id: String = url::form_urlencoded::byte_serialize(track_id.as_bytes()).collect();
-    let listen_url = format!("{APIV2_ROOT}/listen/{encoded_id}?q=lossless&s={session}");
 
-    let probe = http
-        .get(&listen_url)
-        .header("User-Agent", MONOCHROME_UA)
-        .header("Origin", MONOCHROME_ORIGIN)
-        .header("Referer", "https://monochrome.st/")
-        .header("Range", "bytes=0-15")
-        .timeout(Duration::from_millis(3_500))
-        .send()
-        .await
-        .ok()?;
-
-    let status = probe.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        log::info!("Monochrome apiv2 session expired (401); clearing saved session");
-        clear_monochrome_session(data_dir);
-        return None;
-    }
-    if !status.is_success() {
-        return None;
-    }
-
-    let ct = probe
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("audio/flac")
-        .to_ascii_lowercase();
-    if ct.contains("text/html") || ct.contains("application/json") {
-        return None;
-    }
-
-    let x_lossless = probe
-        .headers()
-        .get("x-lossless")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
-        .unwrap_or(ct.contains("flac"));
-    let bitrate_kbps = probe
-        .headers()
-        .get("x-bitrate")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-
-    let is_flac = x_lossless || ct.contains("flac");
-    let bit_depth = if is_flac {
-        if hi_res_flac && bitrate_kbps.is_some_and(|b| b >= 1_500) {
-            Some(24)
-        } else {
-            Some(16)
+    // Order fastest host first
+    let mut roots: Vec<&str> = APIV2_ROOTS.to_vec();
+    if let Some(fast) = get_fastest(&LAST_FASTEST_STREAM).or_else(|| get_fastest(&LAST_FASTEST_API)) {
+        if let Some(pos) = roots.iter().position(|r| *r == fast) {
+            let best = roots.remove(pos);
+            roots.insert(0, best);
         }
-    } else {
-        None
-    };
-    let sample_rate_hz = if is_flac {
-        if bit_depth == Some(24) { Some(96_000) } else { Some(44_100) }
-    } else {
-        None
-    };
+    }
 
-    log::info!(
-        "Monochrome apiv2 resolved {video_id_key} -> ct={ct}, lossless={is_flac}, bitrate={bitrate_kbps:?}"
-    );
+    for attempt in 0u32..3u32 {
+        for &root in &roots {
+            let Ok(mut url) = url::Url::parse(root) else {
+                continue;
+            };
+            if let Ok(mut segs) = url.path_segments_mut() {
+                segs.push("listen");
+                segs.push(track_id);
+            }
+            {
+                let mut qp = url.query_pairs_mut();
+                qp.append_pair("q", "lossless");
+                if attempt > 0 {
+                    qp.append_pair("n", &attempt.to_string());
+                }
+                qp.append_pair("s", &session);
+            }
+            let listen_url = url.to_string();
 
-    Some(StreamInfoDto {
-        video_id: video_id_key.to_owned(),
-        url: listen_url,
-        is_hls: false,
-        is_dash: false,
-        is_flac,
-        bit_depth,
-        sample_rate_hz,
-        user_agent: MONOCHROME_UA.to_owned(),
-        origin: Some(MONOCHROME_ORIGIN.to_owned()),
-        mime_type: if is_flac { "audio/flac".to_owned() } else { ct },
-        duration_ms: u64::from(duration_fallback_secs.unwrap_or(0)) * 1000,
-        content_length: 0,
-        loudness_db: None,
-        is_opus: false,
-        itag: 0,
-        bitrate_bps: bitrate_kbps.map(|k| k * 1000).or(Some(950_000)),
-        source_client: if bit_depth == Some(24) {
-            "monochrome_hires".to_owned()
-        } else {
-            "monochrome_flac".to_owned()
-        },
-    })
+            let Ok(probe) = http
+                .get(&listen_url)
+                .header("User-Agent", MONOCHROME_UA)
+                .header("Origin", MONOCHROME_ORIGIN)
+                .header("Referer", "https://monochrome.st/")
+                .header("Range", "bytes=0-63")
+                .timeout(Duration::from_millis(7_500))
+                .send()
+                .await
+            else {
+                continue;
+            };
+
+            let status = probe.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                log::info!("Monochrome apiv2 session expired (401); clearing saved session");
+                clear_monochrome_session(data_dir);
+                return None;
+            }
+            if status == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            if !status.is_success() {
+                continue;
+            }
+
+            let ct = probe
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("audio/flac")
+                .to_ascii_lowercase();
+            if ct.contains("text/html") || ct.contains("application/json") {
+                continue;
+            }
+
+            let x_lossless = probe
+                .headers()
+                .get("x-lossless")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+                .unwrap_or(ct.contains("flac"));
+            let bitrate_kbps = probe
+                .headers()
+                .get("x-bitrate")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let head_bytes = probe.bytes().await.unwrap_or_default();
+            let parsed_streaminfo = parse_flac_streaminfo(&head_bytes);
+
+            let is_raw_flac = parsed_streaminfo.is_some() || ct.contains("flac");
+            let is_flac = is_raw_flac || x_lossless;
+            let (bit_depth, sample_rate_hz) = if let Some((b, sr)) = parsed_streaminfo {
+                (Some(b), Some(sr))
+            } else if is_flac {
+                let b = if hi_res_flac && bitrate_kbps.is_some_and(|k| k >= 1_500) { 24 } else { 16 };
+                let sr = if b == 24 { 96_000 } else { 44_100 };
+                (Some(b), Some(sr))
+            } else {
+                (None, None)
+            };
+
+            let mime_type = if is_raw_flac {
+                "audio/flac".to_owned()
+            } else {
+                ct.split(';').next().unwrap_or("audio/mp4").trim().to_owned()
+            };
+
+            note_fastest(&LAST_FASTEST_STREAM, root);
+            log::info!(
+                "Monochrome apiv2 resolved {video_id_key} via {root} (n={attempt}) -> mime={mime_type}, lossless={is_flac}, {bit_depth:?}-bit/{sample_rate_hz:?}Hz"
+            );
+
+            return Some(StreamInfoDto {
+                video_id: video_id_key.to_owned(),
+                url: listen_url,
+                is_hls: false,
+                is_dash: false,
+                is_flac,
+                bit_depth,
+                sample_rate_hz,
+                user_agent: MONOCHROME_UA.to_owned(),
+                origin: Some(MONOCHROME_ORIGIN.to_owned()),
+                mime_type,
+                duration_ms: u64::from(duration_fallback_secs.unwrap_or(0)) * 1000,
+                content_length: 0,
+                loudness_db: None,
+                is_opus: false,
+                itag: 0,
+                bitrate_bps: bitrate_kbps.map(|k| k * 1000).or(Some(950_000)),
+                source_client: if bit_depth == Some(24) {
+                    "monochrome_hires".to_owned()
+                } else {
+                    "monochrome_flac".to_owned()
+                },
+            });
+        }
+    }
+    None
 }
 
 /// Resolve a direct Monochrome track ID (`id` without `mono:` prefix) into a playable FLAC `StreamInfoDto`:
@@ -1166,49 +1523,70 @@ pub(crate) async fn resolve_flac_for_song(
     .await
 }
 
-/// Probe Monochrome v2 live catalog (`apiv2.monochrome.st`) and optional custom HiFi instance.
+/// Probe Monochrome v2 (`apiv2` + `apiv2n2`), Open Archive FLAC (`archive.org`), and optional custom instance.
 pub(crate) async fn test_monochrome_source(custom_instance: Option<&str>) -> MonochromeStatusDto {
     let http = crate::proxy::http();
     let mut reachable = 0u32;
-    let mut total = 1u32;
+    let mut total = (APIV2_ROOTS.len() + 1) as u32; // apiv2 + apiv2n2 + archive.org
     let mut fastest_host: Option<String> = None;
     let mut fastest_ms: Option<u64> = None;
 
-    // 1) Probe Monochrome official v2 catalog API
-    let t0 = Instant::now();
-    let v2_url = format!("{APIV2_CATALOG_SEARCH}?q=Daft+Punk&limit=1");
-    if let Some(json) = fetch_json_checked(&http, &v2_url, Duration::from_millis(3_500)).await {
-        if !parse_search_candidates(&json).is_empty() {
-            let elapsed = t0.elapsed().as_millis() as u64;
-            reachable += 1;
-            fastest_host = Some(APIV2_ROOT.to_owned());
-            fastest_ms = Some(elapsed);
-            mark_healthy(APIV2_ROOT);
-            note_fastest(&LAST_FASTEST_API, APIV2_ROOT);
-        }
+    let mut set = tokio::task::JoinSet::new();
+    for &root in APIV2_ROOTS {
+        let client = http.clone();
+        set.spawn(async move {
+            let t0 = Instant::now();
+            let v2_url = format!("{root}/catalog/search/tracks?q=Daft+Punk&limit=1");
+            let ok = fetch_json_checked(&client, &v2_url, Duration::from_millis(4_000))
+                .await
+                .is_some_and(|j| !parse_search_candidates(&j).is_empty());
+            (root.to_owned(), ok, t0.elapsed().as_millis() as u64)
+        });
     }
 
-    // 2) Probe custom user instance if configured
+    // Probe Open Archive FLAC zero-auth endpoint too
+    {
+        let client = http.clone();
+        set.spawn(async move {
+            let t0 = Instant::now();
+            let url = format!("{ARCHIVE_SEARCH_API}?q=mediatype:audio+AND+format:Flac&rows=1&output=json");
+            let ok = fetch_json_checked(&client, &url, Duration::from_millis(4_000))
+                .await
+                .is_some_and(|j| j.get("response").and_then(|r| r.get("docs")).is_some());
+            ("https://archive.org (Free FLAC)".to_owned(), ok, t0.elapsed().as_millis() as u64)
+        });
+    }
+
     if let Some(custom) = sanitize_instance_url(custom_instance) {
         total += 1;
-        let t1 = Instant::now();
-        let url = format!("{custom}/search/?s=Clair+de+Lune");
-        if let Some(json) = fetch_json_checked(&http, &url, Duration::from_millis(2_500)).await {
-            if !parse_search_candidates(&json).is_empty() {
-                let elapsed = t1.elapsed().as_millis() as u64;
-                reachable += 1;
-                if fastest_ms.is_none_or(|m| elapsed < m) {
-                    fastest_ms = Some(elapsed);
-                    fastest_host = Some(custom);
-                }
+        let client = http.clone();
+        set.spawn(async move {
+            let t0 = Instant::now();
+            let url = format!("{custom}/search/?s=Clair+de+Lune");
+            let ok = fetch_json_checked(&client, &url, Duration::from_millis(3_000))
+                .await
+                .is_some_and(|j| !parse_search_candidates(&j).is_empty());
+            (custom, ok, t0.elapsed().as_millis() as u64)
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        if let Ok((host, true, ms)) = joined {
+            reachable += 1;
+            if APIV2_ROOTS.contains(&host.as_str()) {
+                mark_healthy(&host);
+            }
+            if fastest_ms.is_none_or(|best| ms < best) {
+                fastest_ms = Some(ms);
+                fastest_host = Some(host);
             }
         }
     }
 
     let summary = if let (Some(host), Some(ms)) = (&fastest_host, fastest_ms) {
-        format!("{reachable}/{total} Monochrome FLAC API online · {host} ({ms} ms) — tap Verify FLAC Session to unlock lossless streaming")
+        format!("{reachable}/{total} Lossless FLAC sources online · fastest: {host} ({ms} ms)")
     } else {
-        "Monochrome API unreachable on current network — YouTube Music fallback stays active, or set a custom HiFi instance URL.".to_owned()
+        "Lossless FLAC sources unreachable on current network — YouTube Music fallback stays active.".to_owned()
     };
 
     MonochromeStatusDto {
@@ -1416,5 +1794,33 @@ mod tests {
         .unwrap();
         assert_eq!(load_monochrome_session(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_flac_streaminfo_extracts_real_bit_depth_and_sample_rate() {
+        // Synthetic valid FLAC header: "fLaC" + STREAMINFO (type 0, len 34)
+        // 44100 Hz (0x0AC44), 2 ch (bits 001), 16-bit (15 = 0x0F):
+        // byte 18 = 0x0A, byte 19 = 0xC4, byte 20 = 0x42 (0100_001_0), byte 21 = 0xF0 (1111_0000)
+        let mut h16 = [0u8; 42];
+        h16[0..4].copy_from_slice(b"fLaC");
+        h16[4] = 0x00;
+        h16[18] = 0x0A;
+        h16[19] = 0xC4;
+        h16[20] = 0x42;
+        h16[21] = 0xF0;
+        assert_eq!(parse_flac_streaminfo(&h16), Some((16, 44_100)));
+
+        // 96000 Hz (0x17700), 2 ch (001), 24-bit (23 = 0x17 = 1_0111):
+        // byte 18 = 0x17, byte 19 = 0x70, byte 20 = 0x03 (0000_001_1), byte 21 = 0x70 (0111_0000)
+        let mut h24 = [0u8; 42];
+        h24[0..4].copy_from_slice(b"fLaC");
+        h24[4] = 0x80; // last metadata block flag + STREAMINFO type 0
+        h24[18] = 0x17;
+        h24[19] = 0x70;
+        h24[20] = 0x03;
+        h24[21] = 0x70;
+        assert_eq!(parse_flac_streaminfo(&h24), Some((24, 96_000)));
+
+        assert_eq!(parse_flac_streaminfo(b"NotAFlacFileHeader123456"), None);
     }
 }

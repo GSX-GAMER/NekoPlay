@@ -332,5 +332,19 @@ Every animation from the upstream Windows Aeri (`ytm-rs`) desktop source has bee
    - Added one-tap **"Open Notification & Island Settings"** button and package-allowlist diagnostics in Settings (plus signed `oemCapsuleTest` APK using `com.apple.android.music` for strict Global OriginOS ROM whitelists).
 4. **Verification:** `cargo check` clean, `12/12` Rust Android tests pass, all Android JVM unit tests pass (including `OriginIslandHelperTest` + `MonochromeSessionHelper` normalization tests), all 4 APK flavors build cleanly, and live emulator E2E confirmed `FLAC (25)` live Monochrome results, `android.largeIcon` Bitmap + `android.requestPromotedOngoing=true` + `ONGOING_EVENT|NO_CLEAR`, and `ZERO_CRASHES`.
 
+### v1.3 (`nekoplay-v1.3`) — Live Native FLAC Playback Fix, Multi-Node Monochrome `apiv2n2` Failover & Zero-Auth Open Archive FLAC
+
+1. **Root-Cause Fixes for Monochrome FLAC ([monochrome.rs](src/android/monochrome.rs), [bridge.rs](src/android/bridge.rs), [PlaybackController.kt](android/app/src/main/java/com/nekoplay/app/player/PlaybackController.kt)):**
+   - **Fixed FLAC-tab playback bug:** Tapping a track in the Search **FLAC** tab (`mono:` / `arch:`) now always forces lossless-first resolution even when the global Settings toggle `Prefer Lossless FLAC` is off.
+   - **Multi-node Monochrome failover & upstream retry:** Races BOTH `https://apiv2.monochrome.st` and `https://apiv2n2.monochrome.st` for catalog search, `/session`, and `/listen/{id}?q=lossless&s={session}` across upstream attempts `&n=0,1,2` (7.5 s timeout, RFC-3986 path segment encoding).
+   - **Real 42-byte `fLaC` `STREAMINFO` header parser:** Extracts exact `(bit_depth, sample_rate_hz)` (e.g., `16-bit / 44.1 kHz`, `24-bit / 96 kHz`) directly from raw `fLaC` stream bytes, and avoids forcing `MimeTypes.AUDIO_FLAC` on non-raw containers so ExoPlayer sniffs cleanly.
+   - **Upgraded Monochrome Verification ([MonochromeVerifyWebViewScreen.kt](android/app/src/main/java/com/nekoplay/app/auth/MonochromeVerifyWebViewScreen.kt)):** Uses Monochrome's official dedicated challenge frame (`https://monochrome.st/challenge` hosted inside `https://tauri.localhost/`) with automatic token exchange (`POST /session`) plus a **"Full Site"** toggle.
+2. **Zero-Auth Real Lossless FLAC Workaround (Open Archive FLAC `archive.org`):**
+   - Races live Open Archive `format:Flac` recordings (`arch:` IDs) alongside Monochrome in the Search **FLAC** tab (`FREE FLAC` badge) and as a zero-auth lossless fallback before YouTube Music.
+   - Added a 1-tap **"Play Live FLAC Audio Test (16-bit / 44.1 kHz)"** button in **Settings → Secondary Lossless FLAC Source**.
+3. **Live Emulator Verification (`Medium_Phone_API_37.0`):**
+   - Verified real native `audio/flac` streams resolved at both **`24-bit / 96000 Hz`** and **`16-bit / 44100 Hz`**, actively playing (`state=PLAYING(3)`, advancing `position=3007 → 6022 → 12000 ms`, `FLAC · 16-BIT / 44.1 KHZ` live Now Playing pill, **0 crashes**), with **13/13** Rust Android tests and all Android JVM tests passing.
+
+
 
 

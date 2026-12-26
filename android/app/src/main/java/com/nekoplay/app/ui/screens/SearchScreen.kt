@@ -144,6 +144,9 @@ class SearchViewModel @Inject constructor(
 
     fun formatBadgeForTrack(track: Track, flacTracks: List<Track>, defaultCodec: String): String {
         repository.getCachedFormatTag(track.id)?.let { return it }
+        if (track.id.startsWith("arch:")) {
+            return "FREE FLAC"
+        }
         if (track.id.startsWith("mono:")) {
             return if (track.albumName?.contains("Hi-Res", ignoreCase = true) == true) {
                 "HI-RES FLAC"
@@ -568,9 +571,9 @@ fun SearchScreen(
                                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text("Monochrome Lossless FLAC", style = MaterialTheme.typography.titleLarge)
+                                    Text("Lossless FLAC (Monochrome + Open Archive)", style = MaterialTheme.typography.titleLarge)
                                     Text(
-                                        text = "Live catalog via apiv2.monochrome.st · 16/24-bit FLAC with seamless YouTube Music fallback",
+                                        text = "FREE FLAC tracks play native lossless immediately · Monochrome tracks stream 16/24-bit FLAC once verified (with seamless YouTube Music fallback)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
