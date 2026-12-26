@@ -1,6 +1,9 @@
 package com.nekoplay.app.ui.screens
 
 import android.app.Activity
+import android.content.Intent
+import android.provider.Settings
+import com.nekoplay.app.auth.MonochromeSessionHelper
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -216,6 +219,7 @@ class SettingsViewModel @Inject constructor(
 fun SettingsScreen(
     onOpenSignIn: () -> Unit,
     onOpenConnectedServices: () -> Unit,
+    onOpenMonochromeVerify: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val settings by viewModel.settings.collectAsState()
@@ -439,12 +443,41 @@ fun SettingsScreen(
 
             // ---- Secondary Lossless FLAC Source (Monochrome) ----
             item(key = "monochrome_flac") {
+                var flacSessionActive by remember { mutableStateOf(MonochromeSessionHelper.hasActiveSession(context)) }
                 SettingsCard("Secondary Lossless FLAC Source (Monochrome)") {
                     Text(
-                        text = "Streams 16-bit / 24-bit Hi-Res FLAC via monochrome.st HiFi mirrors with instant automatic fallback to YouTube Music.",
+                        text = "Searches live via apiv2.monochrome.st and streams 16-bit / 24-bit Hi-Res FLAC with automatic fallback to YouTube Music.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = if (flacSessionActive) {
+                            "Monochrome FLAC Session: Active ✓"
+                        } else {
+                            "Monochrome FLAC Session: Not verified yet (verify once for lossless streaming)"
+                        },
+                        style = NekoMonoStyle,
+                        color = if (flacSessionActive) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onOpenMonochromeVerify) {
+                            Text(if (flacSessionActive) "Re-verify Monochrome" else "Verify Monochrome FLAC")
+                        }
+                        if (flacSessionActive) {
+                            OutlinedButton(onClick = {
+                                MonochromeSessionHelper.clearSession(context)
+                                flacSessionActive = false
+                            }) {
+                                Text("Clear")
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     ToggleRow(
                         title = "Prefer Lossless FLAC (Monochrome)",
@@ -545,6 +578,9 @@ fun SettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                     Spacer(Modifier.height(8.dp))
                     val capsulePlatform = remember { OriginIslandHelper.detectPlatform() }
+                    val isAllowlisted = remember(context.packageName) {
+                        OriginIslandHelper.isAllowlistedCapsulePackage(context.packageName)
+                    }
                     Text(
                         text = "OEM Live Media Capsule",
                         style = MaterialTheme.typography.titleSmall
@@ -555,10 +591,28 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.tertiary
                     )
                     Text(
-                        text = "Persistent Media3 MediaStyle + Vivo/iQOO Origin Island & OPPO/Realme/OnePlus Fluid Cloud / Live Alerts active.",
+                        text = if (isAllowlisted) {
+                            "Allowlisted OEM capsule package active · Vivo OriginOS SuperX (`notification.superx.*`), Android 16 Promoted Ongoing, and ColorOS/Realme/OnePlus Live Alerts enabled."
+                        } else {
+                            "Persistent Media3 MediaStyle + Vivo OriginOS SuperX (`notification.superx.*`) & Android 16 Live Updates active. Note: Global Vivo/iQOO OriginOS & ColorOS ROMs may restrict third-party islands by package ID — install the `oemCapsuleTest` APK (`com.apple.android.music`) if Origin Island is filtered."
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            }
+                        }
+                    ) {
+                        Text("Open Notification & Island Settings")
+                    }
                 }
             }
 

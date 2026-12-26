@@ -48,7 +48,10 @@ data class MediaCapsulePayload(
 
 /**
  * Isolated OEM Live Media Capsule helper supporting:
- * - **Vivo / iQOO** (OriginOS Origin Island `MEDIA_PLAYBACK` scene extras: `CREATE` / `UPDATE` / `END`)
+ * - **Vivo / iQOO** (OriginOS 4/5/6 Origin Island `notification.superx.*` + legacy `origin_island_*`
+ *   `MEDIA_PLAYBACK` scene extras: `CREATE` / `UPDATE` / `END`, capsule sub-bundle, artwork bitmap,
+ *   and `FLAG_ONGOING_EVENT | FLAG_NO_CLEAR`)
+ * - **Android 16 / OriginOS 6 Live Updates** (`android.requestPromotedOngoing` + `android.shortCriticalText`)
  * - **OPPO** (ColorOS Fluid Cloud)
  * - **Realme** (Realme UI Live Alerts)
  * - **OnePlus** (OxygenOS Live Alerts)
@@ -62,7 +65,34 @@ object OriginIslandHelper {
     const val MEDIA_CHANNEL_ID = "nekoplay_media_playback"
     const val MEDIA_CHANNEL_NAME = "Nekoplay Media Playback"
 
-    // Vivo OriginOS Origin Island scene keys
+    // Android 16 / OriginOS 6 Promoted Ongoing (Live Updates) standard extras
+    internal const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
+    internal const val EXTRA_SHORT_CRITICAL_TEXT = "android.shortCriticalText"
+
+    // Vivo OriginOS 4/5/6 real SuperX / Atomic Island extras (`notification.superx.*`)
+    internal const val SUPERX_SCENE_KEY = "notification.superx.scene"
+    internal const val SUPERX_OPERATION_KEY = "notification.superx.operation"
+    internal const val SUPERX_OP_CODE_KEY = "notification.superx.operationCode"
+    internal const val SUPERX_TEMPLATE_KEY = "notification.superx.template"
+    internal const val SUPERX_SHOW_CAPSULE_KEY = "notification.superx.showCapsule"
+    internal const val SUPERX_CAPSULE_KEY = "notification.superx.capsule"
+    internal const val SUPERX_TITLE_KEY = "notification.superx.title"
+    internal const val SUPERX_CONTENT_KEY = "notification.superx.content"
+    internal const val SUPERX_SUBTITLE_KEY = "notification.superx.subTitle"
+    internal const val SUPERX_ICON_KEY = "notification.superx.icon"
+    internal const val SUPERX_CLICK_INTENT_KEY = "notification.superx.clickIntent"
+    internal const val SUPERX_KEEP_DURATION_KEY = "notification.superx.keepDuration"
+    internal const val SUPERX_IS_PLAYING_KEY = "notification.superx.isPlaying"
+
+    // Capsule sub-bundle keys read by Vivo OriginOS SystemUI
+    internal const val CAPSULE_TYPE_KEY = "capsule_type"
+    internal const val CAPSULE_TITLE_KEY = "capsule_title"
+    internal const val CAPSULE_CONTENT_KEY = "capsule_content"
+    internal const val CAPSULE_ICON_KEY = "capsule_icon"
+    internal const val CAPSULE_CLICK_INTENT_KEY = "capsule_click_intent"
+    internal const val CAPSULE_PLAYING_KEY = "capsule_playing"
+
+    // Backward-compatible Vivo Origin Island keys
     internal const val VIVO_SCENE_KEY = "notification.origin.island.scene"
     internal const val VIVO_OPERATION_KEY = "notification.origin.island.operation"
     internal const val VIVO_OP_CODE_KEY = "notification.origin.island.operation_code"
@@ -81,6 +111,14 @@ object OriginIslandHelper {
     internal const val OPLUS_CAPSULE_ENABLED_KEY = "oplus_live_alerts_media"
     internal const val OPLUS_CAPSULE_SCENE_KEY = "oplus_live_alerts_scene"
     internal const val OPLUS_CAPSULE_PLAYING_KEY = "oplus_live_alerts_playing"
+
+    private val ALLOWLISTED_CAPSULE_PACKAGES = setOf(
+        "com.apple.android.music",
+        "com.spotify.music",
+        "com.google.android.apps.youtube.music",
+        "org.videolan.vlc",
+        "com.soundcloud.android"
+    )
 
     @Volatile
     private var activeVivoMediaId: String? = null
@@ -121,6 +159,13 @@ object OriginIslandHelper {
         OemCapsulePlatform.ONEPLUS_LIVE_ALERTS -> true
         else -> false
     }
+
+    /**
+     * Returns true when the installed package name matches an OEM SystemUI allowlisted music
+     * package ID (such as the `oemCapsuleTest` build flavor with `com.apple.android.music`).
+     */
+    fun isAllowlistedCapsulePackage(packageName: String): Boolean =
+        packageName.trim().lowercase() in ALLOWLISTED_CAPSULE_PACKAGES
 
     /**
      * Ensures the playback notification channel exists with at least [NotificationManager.IMPORTANCE_LOW]
@@ -172,13 +217,41 @@ object OriginIslandHelper {
     }
 
     /**
-     * Builds the Vivo OriginOS Origin Island `MEDIA_PLAYBACK` extras bundle cleanly.
+     * Builds Vivo OriginOS 4/5/6 Origin Island `notification.superx.*` + compatibility extras.
      */
     fun buildVivoOriginIslandExtras(
         payload: MediaCapsulePayload,
         operation: OriginIslandOperation
     ): Bundle = Bundle().apply {
-        putBoolean(VIVO_ENABLED_KEY, operation != OriginIslandOperation.END)
+        val active = operation != OriginIslandOperation.END
+        val isPlayingActive = payload.isPlaying && active
+
+        // 1. Official OriginOS SuperX / Atomic Island extras (`notification.superx.*`)
+        putString(SUPERX_SCENE_KEY, VIVO_SCENE_MEDIA_PLAYBACK)
+        putString(SUPERX_OPERATION_KEY, operation.wireName)
+        putInt(SUPERX_OP_CODE_KEY, operation.opCode)
+        putInt(SUPERX_TEMPLATE_KEY, 1)
+        putBoolean(SUPERX_SHOW_CAPSULE_KEY, active)
+        putString(SUPERX_TITLE_KEY, payload.title)
+        putString(SUPERX_CONTENT_KEY, payload.artist)
+        putString(SUPERX_SUBTITLE_KEY, payload.album?.takeIf { it.isNotBlank() } ?: payload.artist)
+        putBoolean(SUPERX_IS_PLAYING_KEY, isPlayingActive)
+        putLong(SUPERX_KEEP_DURATION_KEY, 0L)
+        payload.contentIntent?.let { putParcelable(SUPERX_CLICK_INTENT_KEY, it) }
+        payload.artwork?.let { putParcelable(SUPERX_ICON_KEY, it) }
+
+        val capsuleBundle = Bundle().apply {
+            putInt(CAPSULE_TYPE_KEY, 1)
+            putString(CAPSULE_TITLE_KEY, payload.title.take(24))
+            putString(CAPSULE_CONTENT_KEY, payload.artist.take(32))
+            putBoolean(CAPSULE_PLAYING_KEY, isPlayingActive)
+            payload.contentIntent?.let { putParcelable(CAPSULE_CLICK_INTENT_KEY, it) }
+            payload.artwork?.let { putParcelable(CAPSULE_ICON_KEY, it) }
+        }
+        putBundle(SUPERX_CAPSULE_KEY, capsuleBundle)
+
+        // 2. Legacy / companion `origin_island_*` keys
+        putBoolean(VIVO_ENABLED_KEY, active)
         putString(VIVO_SCENE_KEY, VIVO_SCENE_MEDIA_PLAYBACK)
         putString(VIVO_OPERATION_KEY, operation.wireName)
         putInt(VIVO_OP_CODE_KEY, operation.opCode)
@@ -187,7 +260,7 @@ object OriginIslandHelper {
         if (!payload.album.isNullOrBlank()) {
             putString(VIVO_ALBUM_KEY, payload.album)
         }
-        putBoolean(VIVO_IS_PLAYING_KEY, payload.isPlaying && operation != OriginIslandOperation.END)
+        putBoolean(VIVO_IS_PLAYING_KEY, isPlayingActive)
         putLong(VIVO_DURATION_KEY, payload.durationMs.coerceAtLeast(0L))
         putLong(VIVO_POSITION_KEY, payload.positionMs.coerceAtLeast(0L))
         payload.contentIntent?.let { putParcelable(VIVO_CLICK_INTENT_KEY, it) }
@@ -205,9 +278,10 @@ object OriginIslandHelper {
 
     /**
      * Enhances a Media3 foreground [Notification] in-place for:
-     * 1. Universal Media3 + OEM baseline (`VISIBILITY_PUBLIC`, `CATEGORY_TRANSPORT`, `FLAG_ONGOING_EVENT`
-     *    even while paused so Origin Island / Fluid Cloud / Live Alerts don't dismiss the capsule).
-     * 2. Vivo / iQOO OriginOS proprietary `MEDIA_PLAYBACK` extras (`CREATE` / `UPDATE` / `END`).
+     * 1. Universal Media3 + OEM baseline (`VISIBILITY_PUBLIC`, `CATEGORY_TRANSPORT`,
+     *    `FLAG_ONGOING_EVENT | FLAG_NO_CLEAR` even while paused so Origin Island / Fluid Cloud /
+     *    Live Alerts don't dismiss the capsule, plus Android 16 / OriginOS 6 Promoted Ongoing extras).
+     * 2. Vivo / iQOO OriginOS `notification.superx.*` + `MEDIA_PLAYBACK` (`CREATE` / `UPDATE` / `END`).
      * 3. OPPO / Realme / OnePlus Live Alerts / Fluid Cloud metadata hints.
      */
     fun enhanceNotification(
@@ -220,17 +294,35 @@ object OriginIslandHelper {
             notification.visibility = NotificationCompat.VISIBILITY_PUBLIC
             notification.category = NotificationCompat.CATEGORY_TRANSPORT
 
-            if (!ending && payload != null) {
-                // Keep ongoing even while paused so ColorOS, Realme UI, OxygenOS & OriginOS
-                // SystemUI do not prematurely drop the media capsule on pause.
-                notification.flags = (notification.flags or Notification.FLAG_ONGOING_EVENT) and
-                    Notification.FLAG_AUTO_CANCEL.inv()
-            } else {
-                notification.flags = notification.flags and Notification.FLAG_ONGOING_EVENT.inv()
-            }
-
             if (notification.extras == null) {
                 notification.extras = Bundle()
+            }
+
+            if (!ending && payload != null) {
+                // Keep ongoing & non-dismissable even while paused so OriginOS, ColorOS, Realme UI,
+                // and OxygenOS SystemUI do not prematurely drop the media capsule on pause.
+                notification.flags = (notification.flags or
+                    Notification.FLAG_ONGOING_EVENT or
+                    Notification.FLAG_NO_CLEAR) and
+                    Notification.FLAG_AUTO_CANCEL.inv()
+
+                // Android 16 / OriginOS 6 Live Updates (Promoted Ongoing) standard extras
+                notification.extras.putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true)
+                val shortLabel = payload.title.ifBlank { "Playing" }.take(24)
+                notification.extras.putString(EXTRA_SHORT_CRITICAL_TEXT, shortLabel)
+
+                // Guarantee artwork & contentIntent are present on the base notification too
+                if (payload.artwork != null && !notification.extras.containsKey(NotificationCompat.EXTRA_LARGE_ICON)) {
+                    notification.extras.putParcelable(NotificationCompat.EXTRA_LARGE_ICON, payload.artwork)
+                }
+                if (notification.contentIntent == null && payload.contentIntent != null) {
+                    notification.contentIntent = payload.contentIntent
+                }
+            } else {
+                notification.flags = notification.flags and
+                    Notification.FLAG_ONGOING_EVENT.inv() and
+                    Notification.FLAG_NO_CLEAR.inv()
+                notification.extras.putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, false)
             }
 
             when (platform) {

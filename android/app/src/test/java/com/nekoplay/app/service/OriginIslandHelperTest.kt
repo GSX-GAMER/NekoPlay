@@ -1,7 +1,10 @@
 package com.nekoplay.app.service
 
+import com.nekoplay.app.auth.MonochromeSessionHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -51,5 +54,33 @@ class OriginIslandHelperTest {
         assertEquals(OriginIslandOperation.END, OriginIslandHelper.nextVivoOperation("track_2", ending = true))
         // After END, the next track starts cleanly with CREATE again.
         assertEquals(OriginIslandOperation.CREATE, OriginIslandHelper.nextVivoOperation("track_3", ending = false))
+    }
+
+    @Test
+    fun allowlistedCapsulePackagesRecognizedCorrectly() {
+        assertTrue(OriginIslandHelper.isAllowlistedCapsulePackage("com.apple.android.music"))
+        assertTrue(OriginIslandHelper.isAllowlistedCapsulePackage("org.videolan.vlc"))
+        assertTrue(OriginIslandHelper.isAllowlistedCapsulePackage("com.spotify.music"))
+        assertFalse(OriginIslandHelper.isAllowlistedCapsulePackage("com.nekoplay.app"))
+        assertFalse(OriginIslandHelper.isAllowlistedCapsulePackage("com.nekoplay.app.debug"))
+    }
+
+    @Test
+    fun monochromeSessionParserNormalizesMillisAndRejectsExpired() {
+        val now = 1_700_000_000L
+        // Double-encoded JS string from WebView.evaluateJavascript with millisecond expiry
+        val jsReturned = "\"{\\\"session\\\":\\\"tok_abc123\\\",\\\"expires\\\":1700003600000}\""
+        val normalized = MonochromeSessionHelper.parseAndNormalizeSessionJson(jsReturned, nowSecs = now)
+        assertNotNull(normalized)
+        assertTrue(normalized!!.contains("\"session\":\"tok_abc123\""))
+        assertTrue(normalized.contains("\"expires\":1700003600"))
+
+        // Expired token is rejected
+        val expired = "{\"session\":\"old_tok\",\"expires\":1699999000}"
+        assertNull(MonochromeSessionHelper.parseAndNormalizeSessionJson(expired, nowSecs = now))
+
+        // Null / empty JS values are rejected
+        assertNull(MonochromeSessionHelper.parseAndNormalizeSessionJson("null", nowSecs = now))
+        assertNull(MonochromeSessionHelper.parseAndNormalizeSessionJson("", nowSecs = now))
     }
 }

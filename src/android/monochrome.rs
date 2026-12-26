@@ -21,31 +21,32 @@ use serde_json::Value;
 use super::bridge::{LinkDto, NekoplayError, TrackDto};
 use super::playback::StreamInfoDto;
 
+const APIV2_ROOT: &str = "https://apiv2.monochrome.st";
+const APIV2_CATALOG_SEARCH: &str = "https://apiv2.monochrome.st/catalog/search/tracks";
 const INSTANCES_URL: &str = "https://monochrome.st/instances.json";
+const MONOCHROME_ORIGIN: &str = "https://monochrome.st";
 const MONOCHROME_UA: &str = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
 
 const DEFAULT_API_INSTANCES: &[&str] = &[
+    "https://apiv2.monochrome.st",
     "https://eu-central.monochrome.tf",
     "https://us-west.monochrome.tf",
     "https://arran.monochrome.tf",
     "https://api.monochrome.tf",
-    "https://triton.squid.wtf",
     "https://wolf.qqdl.site",
     "https://maus.qqdl.site",
     "https://vogel.qqdl.site",
     "https://hund.qqdl.site",
-    "https://tidal.kinoplus.online",
 ];
 
 const DEFAULT_STREAMING_INSTANCES: &[&str] = &[
+    "https://apiv2.monochrome.st",
     "https://arran.monochrome.tf",
-    "https://triton.squid.wtf",
     "https://wolf.qqdl.site",
     "https://maus.qqdl.site",
     "https://vogel.qqdl.site",
     "https://katze.qqdl.site",
     "https://hund.qqdl.site",
-    "https://hifi.p1nkhamster.xyz",
 ];
 
 const INSTANCES_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
@@ -250,14 +251,16 @@ pub(crate) fn tidal_cover_url(cover_id: Option<&str>) -> Option<String> {
     Some(format!("https://resources.tidal.com/images/{path}/640x640.jpg"))
 }
 
-/// Parse Monochrome / HiFi `/search/?s=...` JSON responses across all known API shapes.
+/// Parse Monochrome v2 (`/catalog/search/tracks?q=...`) AND legacy HiFi v1 (`/search/?s=...`)
+/// JSON responses across all known API shapes.
 pub(crate) fn parse_search_candidates(v: &Value) -> Vec<MonochromeCandidate> {
     let items = v
-        .pointer("/data/tracks/items")
-        .or_else(|| v.pointer("/data/items"))
-        .or_else(|| v.pointer("/tracks/items"))
-        .or_else(|| v.pointer("/items"))
-        .and_then(|x| x.as_array());
+        .get("tracks")
+        .and_then(|x| x.as_array())
+        .or_else(|| v.pointer("/data/tracks/items").and_then(|x| x.as_array()))
+        .or_else(|| v.pointer("/data/items").and_then(|x| x.as_array()))
+        .or_else(|| v.pointer("/tracks/items").and_then(|x| x.as_array()))
+        .or_else(|| v.pointer("/items").and_then(|x| x.as_array()));
 
     let Some(items) = items else {
         return Vec::new();
@@ -266,8 +269,13 @@ pub(crate) fn parse_search_candidates(v: &Value) -> Vec<MonochromeCandidate> {
     items
         .iter()
         .filter_map(|item| {
+            // Skip explicitly unplayable catalog rows
+            if item.get("playable").and_then(|v| v.as_bool()) == Some(false) {
+                return None;
+            }
             let id = item
                 .get("id")
+                .or_else(|| item.get("trackId"))
                 .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_owned)))?;
             let title = item.get("title")?.as_str()?.trim().to_owned();
             if title.is_empty() {
@@ -286,15 +294,32 @@ pub(crate) fn parse_search_candidates(v: &Value) -> Vec<MonochromeCandidate> {
             };
 
             let mut artists: Vec<String> = item
-                .get("artists")
+                .get("artistNames")
                 .and_then(|a| a.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(|s| s.trim().to_owned()))
+                        .filter_map(|n| n.as_str().map(|s| s.trim().to_owned()))
                         .filter(|s| !s.is_empty())
                         .collect()
                 })
                 .unwrap_or_default();
+            if artists.is_empty() {
+                artists = item
+                    .get("artists")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| {
+                                a.get("name")
+                                    .or_else(|| a.get("displayName"))
+                                    .and_then(|n| n.as_str())
+                                    .map(|s| s.trim().to_owned())
+                            })
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
             if artists.is_empty() {
                 if let Some(primary) = item.pointer("/artist/name").and_then(|n| n.as_str()) {
                     let clean = primary.trim();
@@ -308,19 +333,25 @@ pub(crate) fn parse_search_candidates(v: &Value) -> Vec<MonochromeCandidate> {
             }
             let artist = artists.join(", ");
             let album = item
-                .pointer("/album/title")
+                .get("albumTitle")
                 .and_then(|v| v.as_str())
+                .or_else(|| item.pointer("/album/title").and_then(|v| v.as_str()))
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
-            let duration_secs = item.get("duration").and_then(|v| v.as_u64()).map(|d| d as u32);
+            // Monochrome apiv2 returns duration in milliseconds (e.g. 369629); legacy v1 returns seconds (248)
+            let duration_secs = item.get("duration").and_then(|v| v.as_u64()).map(|d| {
+                if d > 10_000 { (d / 1000) as u32 } else { d as u32 }
+            });
             let cover = item
-                .pointer("/album/cover")
+                .get("artwork")
                 .and_then(|v| v.as_str())
+                .or_else(|| item.pointer("/album/cover").and_then(|v| v.as_str()))
                 .or_else(|| item.get("cover").and_then(|v| v.as_str()));
             let audio_quality = item
                 .get("audioQuality")
                 .and_then(|v| v.as_str())
-                .map(str::to_owned);
+                .map(str::to_owned)
+                .or_else(|| Some("LOSSLESS".to_owned()));
             let explicit = item.get("explicit").and_then(|v| v.as_bool()).unwrap_or(false);
 
             Some(MonochromeCandidate {
@@ -589,6 +620,8 @@ async fn fetch_json_checked(http: &reqwest::Client, url: &str, timeout: Duration
         .get(url)
         .header("User-Agent", MONOCHROME_UA)
         .header("Accept", "application/json")
+        .header("Origin", MONOCHROME_ORIGIN)
+        .header("Referer", "https://monochrome.st/")
         .timeout(timeout)
         .send()
         .await
@@ -613,8 +646,40 @@ async fn fetch_json_checked(http: &reqwest::Client, url: &str, timeout: Duration
     serde_json::from_str::<Value>(trimmed).ok()
 }
 
-/// Search Monochrome HiFi mirrors concurrently (hedged race across top 3 healthy mirrors)
-/// with 5-minute in-memory result caching for snappy FLAC tab loading and mid-song upgrades.
+/// Load a user-verified Monochrome playback session (`{"session":"...","expires":...}`)
+/// saved by the visible in-app Monochrome verification WebView.
+pub(crate) fn load_monochrome_session(data_dir: &Path) -> Option<String> {
+    let path = data_dir.join("monochrome_session.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let session = val.get("session")?.as_str()?.trim();
+    if session.is_empty() {
+        return None;
+    }
+    if let Some(raw_expires) = val.get("expires").and_then(|v| v.as_u64()) {
+        let expires = if raw_expires > 10_000_000_000 {
+            raw_expires / 1_000
+        } else {
+            raw_expires
+        };
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if expires <= now_secs + 30 {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+    }
+    Some(session.to_owned())
+}
+
+fn clear_monochrome_session(data_dir: &Path) {
+    let _ = std::fs::remove_file(data_dir.join("monochrome_session.json"));
+}
+
+/// Search Monochrome v2 live catalog (`apiv2.monochrome.st/catalog/search/tracks`) first,
+/// racing any user-configured custom instance in parallel, with 5-minute in-memory caching.
 pub(crate) async fn search_tracks_raw(
     http: &reqwest::Client,
     query: &str,
@@ -634,50 +699,96 @@ pub(crate) async fn search_tracks_raw(
         }
     }
 
-    let (discovered_api, _) = discover_instances(http).await;
-    let mirrors = build_mirror_list(
-        custom_instance,
-        get_fastest(&LAST_FASTEST_API),
-        discovered_api,
-        false,
-    );
-    let raced: Vec<String> = mirrors.into_iter().take(3).collect();
-    if raced.is_empty() {
-        return Vec::new();
-    }
-
-    let mut set = tokio::task::JoinSet::new();
-    for base in raced {
-        let client = http.clone();
-        let q_owned = q.to_owned();
-        set.spawn(async move {
-            let Ok(mut url) = url::Url::parse(&format!("{base}/search/")) else {
-                return (base, None);
-            };
-            url.query_pairs_mut().append_pair("s", &q_owned);
-            let parsed = fetch_json_checked(&client, url.as_str(), SEARCH_TIMEOUT)
-                .await
-                .map(|json| parse_search_candidates(&json));
-            (base, parsed)
-        });
-    }
-
+    // 1) Primary fast path: Monochrome official v2 Catalog API (always live, rich FLAC metadata)
+    //    If user set a custom HiFi instance, try custom first, otherwise hit apiv2 directly!
     let mut winner: Vec<MonochromeCandidate> = Vec::new();
-    let deadline = tokio::time::Instant::now() + TOTAL_RESOLVE_BUDGET;
-    while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, set.join_next()).await {
-        if let Ok((base, Some(candidates))) = joined {
-            mark_healthy(&base);
-            if !candidates.is_empty() {
-                note_fastest(&LAST_FASTEST_API, &base);
-                winner = candidates;
-                set.abort_all();
-                break;
+
+    if let Some(custom) = sanitize_instance_url(custom_instance) {
+        if let Ok(mut url) = url::Url::parse(&format!("{custom}/search/")) {
+            url.query_pairs_mut().append_pair("s", q);
+            if let Some(json) = fetch_json_checked(http, url.as_str(), SEARCH_TIMEOUT).await {
+                let candidates = parse_search_candidates(&json);
+                if !candidates.is_empty() {
+                    winner = candidates;
+                }
             }
-        } else if let Ok((base, None)) = joined {
-            mark_failed(&base);
+        }
+        if winner.is_empty() {
+            if let Ok(mut url) = url::Url::parse(&format!("{custom}/catalog/search/tracks")) {
+                url.query_pairs_mut().append_pair("q", q);
+                url.query_pairs_mut().append_pair("limit", "25");
+                if let Some(json) = fetch_json_checked(http, url.as_str(), SEARCH_TIMEOUT).await {
+                    let candidates = parse_search_candidates(&json);
+                    if !candidates.is_empty() {
+                        winner = candidates;
+                    }
+                }
+            }
         }
     }
-    set.abort_all();
+
+    if winner.is_empty() {
+        if let Ok(mut url) = url::Url::parse(APIV2_CATALOG_SEARCH) {
+            url.query_pairs_mut().append_pair("q", q);
+            url.query_pairs_mut().append_pair("limit", "25");
+            if let Some(json) = fetch_json_checked(http, url.as_str(), Duration::from_millis(3_500)).await {
+                let candidates = parse_search_candidates(&json);
+                if !candidates.is_empty() {
+                    mark_healthy(APIV2_ROOT);
+                    note_fastest(&LAST_FASTEST_API, APIV2_ROOT);
+                    winner = candidates;
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: race legacy HiFi mirrors only if apiv2 returned nothing
+    if winner.is_empty() {
+        let (discovered_api, _) = discover_instances(http).await;
+        let mirrors = build_mirror_list(
+            custom_instance,
+            get_fastest(&LAST_FASTEST_API),
+            discovered_api,
+            false,
+        );
+        let raced: Vec<String> = mirrors
+            .into_iter()
+            .filter(|m| m != APIV2_ROOT)
+            .take(3)
+            .collect();
+
+        let mut set = tokio::task::JoinSet::new();
+        for base in raced {
+            let client = http.clone();
+            let q_owned = q.to_owned();
+            set.spawn(async move {
+                let Ok(mut url) = url::Url::parse(&format!("{base}/search/")) else {
+                    return (base, None);
+                };
+                url.query_pairs_mut().append_pair("s", &q_owned);
+                let parsed = fetch_json_checked(&client, url.as_str(), SEARCH_TIMEOUT)
+                    .await
+                    .map(|json| parse_search_candidates(&json));
+                (base, parsed)
+            });
+        }
+
+        let deadline = tokio::time::Instant::now() + TOTAL_RESOLVE_BUDGET;
+        while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, set.join_next()).await {
+            if let Ok((base, Some(candidates))) = joined {
+                mark_healthy(&base);
+                if !candidates.is_empty() {
+                    note_fastest(&LAST_FASTEST_API, &base);
+                    winner = candidates;
+                    set.abort_all();
+                    break;
+                }
+            } else if let Ok((base, None)) = joined {
+                mark_failed(&base);
+            }
+        }
+        set.abort_all();
+    }
 
     if !winner.is_empty() {
         let mut guard = SEARCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -747,8 +858,111 @@ pub(crate) async fn search_monochrome_tracks(
         .collect())
 }
 
-/// Resolve a direct Monochrome track ID (`id` without `mono:` prefix) into a playable FLAC `StreamInfoDto`
-/// by racing the top 3 healthy streaming mirrors concurrently.
+/// Try resolving a direct lossless stream from `apiv2.monochrome.st/listen/{id}?q=lossless&s={session}`
+/// using a user-verified Monochrome playback session stored in `data_dir/monochrome_session.json`.
+async fn resolve_apiv2_listen_stream(
+    http: &reqwest::Client,
+    track_id: &str,
+    video_id_key: &str,
+    duration_fallback_secs: Option<u32>,
+    hi_res_flac: bool,
+    data_dir: &Path,
+) -> Option<StreamInfoDto> {
+    let session = load_monochrome_session(data_dir)?;
+    let encoded_id: String = url::form_urlencoded::byte_serialize(track_id.as_bytes()).collect();
+    let listen_url = format!("{APIV2_ROOT}/listen/{encoded_id}?q=lossless&s={session}");
+
+    let probe = http
+        .get(&listen_url)
+        .header("User-Agent", MONOCHROME_UA)
+        .header("Origin", MONOCHROME_ORIGIN)
+        .header("Referer", "https://monochrome.st/")
+        .header("Range", "bytes=0-15")
+        .timeout(Duration::from_millis(3_500))
+        .send()
+        .await
+        .ok()?;
+
+    let status = probe.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        log::info!("Monochrome apiv2 session expired (401); clearing saved session");
+        clear_monochrome_session(data_dir);
+        return None;
+    }
+    if !status.is_success() {
+        return None;
+    }
+
+    let ct = probe
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("audio/flac")
+        .to_ascii_lowercase();
+    if ct.contains("text/html") || ct.contains("application/json") {
+        return None;
+    }
+
+    let x_lossless = probe
+        .headers()
+        .get("x-lossless")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+        .unwrap_or(ct.contains("flac"));
+    let bitrate_kbps = probe
+        .headers()
+        .get("x-bitrate")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let is_flac = x_lossless || ct.contains("flac");
+    let bit_depth = if is_flac {
+        if hi_res_flac && bitrate_kbps.is_some_and(|b| b >= 1_500) {
+            Some(24)
+        } else {
+            Some(16)
+        }
+    } else {
+        None
+    };
+    let sample_rate_hz = if is_flac {
+        if bit_depth == Some(24) { Some(96_000) } else { Some(44_100) }
+    } else {
+        None
+    };
+
+    log::info!(
+        "Monochrome apiv2 resolved {video_id_key} -> ct={ct}, lossless={is_flac}, bitrate={bitrate_kbps:?}"
+    );
+
+    Some(StreamInfoDto {
+        video_id: video_id_key.to_owned(),
+        url: listen_url,
+        is_hls: false,
+        is_dash: false,
+        is_flac,
+        bit_depth,
+        sample_rate_hz,
+        user_agent: MONOCHROME_UA.to_owned(),
+        origin: Some(MONOCHROME_ORIGIN.to_owned()),
+        mime_type: if is_flac { "audio/flac".to_owned() } else { ct },
+        duration_ms: u64::from(duration_fallback_secs.unwrap_or(0)) * 1000,
+        content_length: 0,
+        loudness_db: None,
+        is_opus: false,
+        itag: 0,
+        bitrate_bps: bitrate_kbps.map(|k| k * 1000).or(Some(950_000)),
+        source_client: if bit_depth == Some(24) {
+            "monochrome_hires".to_owned()
+        } else {
+            "monochrome_flac".to_owned()
+        },
+    })
+}
+
+/// Resolve a direct Monochrome track ID (`id` without `mono:` prefix) into a playable FLAC `StreamInfoDto`:
+/// 1) Official `apiv2.monochrome.st/listen/{id}?q=lossless&s={session}` (if user verified session)
+/// 2) User custom HiFi instance or fallback legacy HiFi mirrors (`/track/?id=...`).
 pub(crate) async fn resolve_monochrome_track_id(
     http: &reqwest::Client,
     track_id: &str,
@@ -758,6 +972,25 @@ pub(crate) async fn resolve_monochrome_track_id(
     custom_instance: Option<&str>,
     data_dir: &Path,
 ) -> Option<StreamInfoDto> {
+    // Path 1: Monochrome v2 live `/listen/{id}?q=lossless` with user-verified session
+    if let Some(stream) = resolve_apiv2_listen_stream(
+        http,
+        track_id,
+        video_id_key,
+        duration_fallback_secs,
+        hi_res_flac,
+        data_dir,
+    )
+    .await
+    {
+        return Some(stream);
+    }
+
+    // Path 2: Custom self-hosted / legacy HiFi v1 mirrors (skip for apiv2 `x:` IDs unless custom URL set)
+    if track_id.contains(':') && sanitize_instance_url(custom_instance).is_none() {
+        return None;
+    }
+
     let (_, discovered_stream) = discover_instances(http).await;
     let mirrors = build_mirror_list(
         custom_instance,
@@ -765,7 +998,11 @@ pub(crate) async fn resolve_monochrome_track_id(
         discovered_stream,
         false,
     );
-    let raced: Vec<String> = mirrors.into_iter().take(3).collect();
+    let raced: Vec<String> = mirrors
+        .into_iter()
+        .filter(|m| m != APIV2_ROOT)
+        .take(3)
+        .collect();
     if raced.is_empty() {
         return None;
     }
@@ -929,52 +1166,49 @@ pub(crate) async fn resolve_flac_for_song(
     .await
 }
 
-/// Probe Monochrome HiFi instances concurrently and return live health status for Settings UI.
+/// Probe Monochrome v2 live catalog (`apiv2.monochrome.st`) and optional custom HiFi instance.
 pub(crate) async fn test_monochrome_source(custom_instance: Option<&str>) -> MonochromeStatusDto {
     let http = crate::proxy::http();
-    let (discovered_api, _) = discover_instances(&http).await;
-    let mirrors = build_mirror_list(
-        custom_instance,
-        get_fastest(&LAST_FASTEST_API),
-        discovered_api,
-        true,
-    );
-    let to_check: Vec<String> = mirrors.into_iter().take(5).collect();
-    let total = to_check.len() as u32;
-
-    let mut set = tokio::task::JoinSet::new();
-    for base in to_check {
-        let client = http.clone();
-        set.spawn(async move {
-            let t0 = Instant::now();
-            let url = format!("{base}/search/?s=Clair+de+Lune");
-            let ok = fetch_json_checked(&client, &url, Duration::from_millis(2_500))
-                .await
-                .is_some_and(|json| !parse_search_candidates(&json).is_empty());
-            (base, ok, t0.elapsed().as_millis() as u64)
-        });
-    }
-
     let mut reachable = 0u32;
+    let mut total = 1u32;
     let mut fastest_host: Option<String> = None;
     let mut fastest_ms: Option<u64> = None;
 
-    while let Some(Ok((base, ok, elapsed))) = set.join_next().await {
-        if ok {
+    // 1) Probe Monochrome official v2 catalog API
+    let t0 = Instant::now();
+    let v2_url = format!("{APIV2_CATALOG_SEARCH}?q=Daft+Punk&limit=1");
+    if let Some(json) = fetch_json_checked(&http, &v2_url, Duration::from_millis(3_500)).await {
+        if !parse_search_candidates(&json).is_empty() {
+            let elapsed = t0.elapsed().as_millis() as u64;
             reachable += 1;
-            mark_healthy(&base);
-            if fastest_ms.is_none_or(|m| elapsed < m) {
-                fastest_ms = Some(elapsed);
-                fastest_host = Some(base.clone());
-                note_fastest(&LAST_FASTEST_API, &base);
+            fastest_host = Some(APIV2_ROOT.to_owned());
+            fastest_ms = Some(elapsed);
+            mark_healthy(APIV2_ROOT);
+            note_fastest(&LAST_FASTEST_API, APIV2_ROOT);
+        }
+    }
+
+    // 2) Probe custom user instance if configured
+    if let Some(custom) = sanitize_instance_url(custom_instance) {
+        total += 1;
+        let t1 = Instant::now();
+        let url = format!("{custom}/search/?s=Clair+de+Lune");
+        if let Some(json) = fetch_json_checked(&http, &url, Duration::from_millis(2_500)).await {
+            if !parse_search_candidates(&json).is_empty() {
+                let elapsed = t1.elapsed().as_millis() as u64;
+                reachable += 1;
+                if fastest_ms.is_none_or(|m| elapsed < m) {
+                    fastest_ms = Some(elapsed);
+                    fastest_host = Some(custom);
+                }
             }
         }
     }
 
     let summary = if let (Some(host), Some(ms)) = (&fastest_host, fastest_ms) {
-        format!("{reachable}/{total} Monochrome FLAC mirrors online · fastest {host} ({ms} ms)")
+        format!("{reachable}/{total} Monochrome FLAC API online · {host} ({ms} ms) — tap Verify FLAC Session to unlock lossless streaming")
     } else {
-        "No public Monochrome FLAC mirrors reachable on current network DNS — YouTube Music fallback stays active, or set a custom HiFi instance URL.".to_owned()
+        "Monochrome API unreachable on current network — YouTube Music fallback stays active, or set a custom HiFi instance URL.".to_owned()
     };
 
     MonochromeStatusDto {
@@ -1128,5 +1362,59 @@ mod tests {
                 "https://slow.mirror.tf"
             ]
         );
+    }
+
+    #[test]
+    fn parse_search_candidates_supports_monochrome_apiv2_catalog_shape() {
+        let payload = json!({
+            "tracks": [
+                {
+                    "id": "x:CwPMIP9yOOql7ttcp7GePQxKqe_CBEqcwG4qSXCU9_w",
+                    "title": "Get Lucky",
+                    "artistNames": ["Daft Punk", "Pharrell Williams"],
+                    "albumTitle": "Random Access Memories",
+                    "artwork": "https://conductor.monochrome.st/default/proxy/mi/sample.jpg",
+                    "duration": 369629,
+                    "explicit": false,
+                    "playable": true
+                }
+            ]
+        });
+        let list = parse_search_candidates(&payload);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "x:CwPMIP9yOOql7ttcp7GePQxKqe_CBEqcwG4qSXCU9_w");
+        assert_eq!(list[0].artist, "Daft Punk, Pharrell Williams");
+        assert_eq!(list[0].duration_secs, Some(369));
+        assert_eq!(list[0].audio_quality.as_deref(), Some("LOSSLESS"));
+        assert_eq!(
+            list[0].thumbnail_url.as_deref(),
+            Some("https://conductor.monochrome.st/default/proxy/mi/sample.jpg")
+        );
+    }
+
+    #[test]
+    fn load_monochrome_session_validates_expiry() {
+        let dir = std::env::temp_dir().join(format!("nekoplay-mono-sess-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let future_exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        std::fs::write(
+            dir.join("monochrome_session.json"),
+            format!(r#"{{"session":"tok_live_123","expires":{future_exp}}}"#),
+        )
+        .unwrap();
+        assert_eq!(load_monochrome_session(&dir).as_deref(), Some("tok_live_123"));
+
+        // Expired session returns None and cleans up
+        std::fs::write(
+            dir.join("monochrome_session.json"),
+            r#"{"session":"tok_old","expires":1000}"#,
+        )
+        .unwrap();
+        assert_eq!(load_monochrome_session(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

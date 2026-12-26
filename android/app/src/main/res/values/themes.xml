@@ -1,7 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <style name="Theme.Nekoplay.WindowAnimation" parent="@android:style/Animation.Activity">
+        <item name="android:activityOpenEnterAnimation">@anim/ytm_open_enter</item>
+        <item name="android:activityOpenExitAnimation">@anim/ytm_open_exit</item>
+        <item name="android:activityCloseEnterAnimation">@anim/ytm_close_enter</item>
+        <item name="android:activityCloseExitAnimation">@anim/ytm_close_exit</item>
+        <item name="android:taskOpenEnterAnimation">@anim/ytm_open_enter</item>
+        <item name="android:taskOpenExitAnimation">@anim/ytm_open_exit</item>
+        <item name="android:taskCloseEnterAnimation">@anim/ytm_close_enter</item>
+        <item name="android:taskCloseExitAnimation">@anim/ytm_close_exit</item>
+    </style>
+
     <style name="Theme.Nekoplay" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#120E18</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@style/Theme.Nekoplay.WindowAnimation</item>
+    </style>
+
+    <style name="Theme.Nekoplay.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#120E18</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_neko</item>
+        <item name="windowSplashScreenAnimationDuration">300</item>
+        <item name="postSplashScreenTheme">@style/Theme.Nekoplay</item>
     </style>
 </resources>

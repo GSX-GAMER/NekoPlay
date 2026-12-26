@@ -111,7 +111,9 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import com.nekoplay.app.auth.MonochromeSessionHelper
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -307,8 +309,10 @@ fun NowPlayingScreen(
     onOpenAlbum: (String) -> Unit,
     onOpenPlaylist: (String) -> Unit,
     onOpenArtist: (String) -> Unit,
+    onOpenMonochromeVerify: () -> Unit = {},
     viewModel: NowPlayingViewModel = hiltViewModel()
 ) {
+    val context = LocalContext.current
     val playback by viewModel.playbackController.state.collectAsState()
     val lyricsState by viewModel.lyricsState.collectAsState()
     val relatedState by viewModel.relatedState.collectAsState()
@@ -1235,6 +1239,46 @@ fun NowPlayingScreen(
                                     tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(22.dp)
                                 )
+                            }
+                        }
+                    }
+                }
+
+                if (!MonochromeSessionHelper.hasActiveSession(context)) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Monochrome FLAC Verification",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                Text(
+                                    "Verify once on monochrome.st to enable live 16/24-bit FLAC streams.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    showFormatSheet = false
+                                    onOpenMonochromeVerify()
+                                },
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Text("Verify", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }

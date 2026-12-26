@@ -8,8 +8,12 @@ import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.session.CacheBitmapLoader
+import com.google.common.util.concurrent.MoreExecutors
+import java.util.concurrent.Executors
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -200,8 +204,16 @@ class MusicPlaybackService : MediaSessionService() {
             NekoMediaNotificationProvider(this) { openAppPendingIntent }
         )
 
+        val bitmapLoader = CacheBitmapLoader(
+            DataSourceBitmapLoader(
+                MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor()),
+                dataSourceFactory
+            )
+        )
+
         mediaSession = MediaSession.Builder(this, sessionPlayer)
             .setSessionActivity(openAppIntent)
+            .setBitmapLoader(bitmapLoader)
             .build()
 
         serviceScope.launch {

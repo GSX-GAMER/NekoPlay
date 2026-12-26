@@ -51,6 +51,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.nekoplay.app.auth.AmazonMusicWebViewScreen
 import com.nekoplay.app.auth.GoogleAuthWebViewScreen
+import com.nekoplay.app.auth.MonochromeVerifyWebViewScreen
 import com.nekoplay.app.auth.SpotifyAuthWebViewScreen
 import com.nekoplay.app.domain.ExternalPlaylistDetail
 import com.nekoplay.app.player.PlaybackController
@@ -115,8 +116,12 @@ fun NekoplayNavHost(
     val navigateConnectedServices: () -> Unit = {
         navController.navigate("accounts")
     }
+    val navigateMonochromeVerify: () -> Unit = {
+        nowPlayingExpanded = false
+        navController.navigate("auth/monochrome")
+    }
 
-    val showChrome = currentRoute !in setOf("auth/google", "auth/spotify", "auth/amazon")
+    val showChrome = currentRoute !in setOf("auth/google", "auth/spotify", "auth/amazon", "auth/monochrome")
     val motionEnabled = LocalAeriMotionEnabled.current
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -241,7 +246,8 @@ fun NekoplayNavHost(
                     SearchScreen(
                         onOpenAlbum = navigateAlbum,
                         onOpenPlaylist = navigatePlaylist,
-                        onOpenArtist = navigateArtist
+                        onOpenArtist = navigateArtist,
+                        onOpenMonochromeVerify = navigateMonochromeVerify
                     )
                 }
 
@@ -258,7 +264,8 @@ fun NekoplayNavHost(
                 composable(TopDestination.SETTINGS.route) {
                     SettingsScreen(
                         onOpenSignIn = navigateSignIn,
-                        onOpenConnectedServices = navigateConnectedServices
+                        onOpenConnectedServices = navigateConnectedServices,
+                        onOpenMonochromeVerify = navigateMonochromeVerify
                     )
                 }
 
@@ -382,6 +389,18 @@ fun NekoplayNavHost(
                         onCancel = { navController.popBackStack() }
                     )
                 }
+
+                composable("auth/monochrome") {
+                    MonochromeVerifyWebViewScreen(
+                        onVerified = {
+                            navController.popBackStack()
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Monochrome lossless FLAC streaming unlocked!")
+                            }
+                        },
+                        onCancel = { navController.popBackStack() }
+                    )
+                }
             }
         }
 
@@ -406,7 +425,8 @@ fun NekoplayNavHost(
                 onDismiss = { nowPlayingExpanded = false },
                 onOpenAlbum = navigateAlbum,
                 onOpenPlaylist = navigatePlaylist,
-                onOpenArtist = navigateArtist
+                onOpenArtist = navigateArtist,
+                onOpenMonochromeVerify = navigateMonochromeVerify
             )
         }
 
