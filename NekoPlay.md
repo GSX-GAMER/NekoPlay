@@ -352,7 +352,7 @@ Every animation from the upstream Windows Aeri (`ytm-rs`) desktop source has bee
 
 ---
 
-## 15. v3.4 Player Banner Gestures, Synchronized Lyrics Surfaces, Discord Activity Sync & Listening Parties
+## 15. v1.4 (`nekoplay-v1.4`) — Player Banner Gestures, Synchronized Lyrics Surfaces, Discord Activity Sync & Listening Parties
 
 1. **Modestly Larger Responsive Player Banner & Conflict-Free Tap Gestures ([PlayerBannerGestures.kt](android/app/src/main/java/com/nekoplay/app/ui/components/PlayerBannerGestures.kt), [NowPlayingScreen.kt](android/app/src/main/java/com/nekoplay/app/ui/screens/NowPlayingScreen.kt), [AeriAnimations.kt](android/app/src/main/java/com/nekoplay/app/ui/components/AeriAnimations.kt)):**
    - **Responsive Banner Sizing:** `PlayerBannerMath.computeBannerSizeDp(...)` scales the square artwork banner responsively (`232–344 dp`, modestly larger than the previous `284 dp` on standard phones) without crowding controls on compact screens.

@@ -15,8 +15,8 @@ android {
         applicationId = "com.nekoplay.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.3.0-neko"
+        versionCode = 6
+        versionName = "1.4.0-neko"
 
         val creatorName = (project.findProperty("nekoCreatorName") as String?) ?: "GSX-GAMER"
         val creatorGithub = (project.findProperty("nekoCreatorGithub") as String?) ?: "https://github.com/GSX-GAMER"
